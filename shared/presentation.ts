@@ -1,5 +1,5 @@
-import type { Locale } from "./format";
-import type { Ticket } from "./model";
+import { formatDuration, type Locale } from "./format.ts";
+import { runElapsedMs, ticketElapsedMs, type RunState, type Ticket } from "./model.ts";
 
 export type SegmentTone = "done" | "working" | "paused" | "blocked" | "pending";
 
@@ -16,7 +16,7 @@ export interface ProgressSegment {
 
 /**
  * Derive visual progress bar segments directly from step state so `working` steps
- * without an explicit percent never render as a solid 100%-complete bar.
+ * without an explicit percent never render as a solid 100%-complete bar or fake partial % block.
  */
 export function buildProgressSegments(tickets: readonly Ticket[], isPaused: boolean): ProgressSegment[] {
   const active = tickets.filter((t) => t.status !== "skipped");
@@ -63,4 +63,86 @@ export function localizeItemLabel(rawLabel: string, locale: Locale): string {
     if (mapped) return mapped;
   }
   return trimmed;
+}
+
+/**
+ * Format honest per-step elapsed/took duration:
+ * - Retroactively added `done` steps with 0ms recorded working time show nothing instead of a misleading "0.0s".
+ * - Under 60s, durations display to 0.1s precision (e.g. "20.1 秒" / "20.1s"); 1..99ms shows "<0.1 秒" / "<0.1s".
+ */
+export function formatStepDuration(
+  status: Ticket["status"],
+  elapsedMs: number,
+  locale: Locale,
+  labels: { elapsed(dur: string): string; took(dur: string): string },
+): string {
+  const safeMs = Math.max(0, elapsedMs);
+  const subTenth = locale === "zh-CN" ? "<0.1 秒" : "<0.1s";
+  const dur = safeMs > 0 && safeMs < 100 ? subTenth : formatDuration(safeMs, locale, true);
+
+  if (status === "working") {
+    return labels.elapsed(dur);
+  }
+  if (status === "done") {
+    if (safeMs <= 0) return "";
+    return labels.took(dur);
+  }
+  if (status === "blocked" && safeMs > 0) {
+    return labels.elapsed(dur);
+  }
+  return "";
+}
+
+/**
+ * Pick UI tick interval: 100ms while any visible active timer is under 60s (0.1s precision),
+ * falling back to 1000ms once all active timers reach >= 60s.
+ */
+export function liveTickIntervalMs(
+  run: Pick<RunState, "elapsedMs" | "activeSince"> | null,
+  tickets: readonly Pick<Ticket, "status" | "elapsedMs" | "workingSince">[],
+  nowMs: number,
+): number {
+  if (run && run.activeSince && runElapsedMs(run, nowMs) < 60_000) {
+    return 100;
+  }
+  for (const t of tickets) {
+    if (t.status === "working" && t.workingSince && ticketElapsedMs(t, nowMs) < 60_000) {
+      return 100;
+    }
+  }
+  return 1000;
+}
+
+/**
+ * Resolve internal ticket IDs in `waitsFor` (e.g. "T01" or "T01, T02") to visible 1-based step labels
+ * matching the step list and segmented progress bar.
+ */
+export function resolveWaitsForLabel(
+  waitsFor: string,
+  tickets: readonly Pick<Ticket, "id" | "status">[],
+  displayItemLabel: string,
+  locale: Locale,
+): string {
+  const indexById = new Map<string, number>();
+  let seq = 0;
+  for (const t of tickets) {
+    if (t.status === "skipped") continue;
+    seq += 1;
+    indexById.set(t.id.toLowerCase(), seq);
+  }
+
+  const parts = waitsFor
+    .split(/[,，]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return waitsFor;
+
+  const sep = locale === "zh-CN" ? "、" : ", ";
+  return parts
+    .map((token) => {
+      const idx = indexById.get(token.toLowerCase());
+      if (idx === undefined) return token;
+      return `${displayItemLabel} ${idx}`;
+    })
+    .join(sep);
 }

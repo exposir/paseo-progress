@@ -6,7 +6,14 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { formatDuration } from "../shared/format.ts";
 import { reduceEvents, runElapsedMs, ticketElapsedMs, type ProgressEvent } from "../shared/model.ts";
-import { buildProgressSegments, countWorkingSteps, localizeItemLabel } from "../shared/presentation.ts";
+import {
+  buildProgressSegments,
+  countWorkingSteps,
+  formatStepDuration,
+  liveTickIntervalMs,
+  localizeItemLabel,
+  resolveWaitsForLabel,
+} from "../shared/presentation.ts";
 import { AGENT_ID_META_KEY, extractFocusedAgentId, resolveSelectedStream } from "../shared/selection.ts";
 import {
   runCommandArgs,
@@ -21,6 +28,7 @@ import {
   runTicketUpdate,
 } from "../server/engine.ts";
 import { listWorkspaceStreams, loadState, workspaceKey } from "../server/store.ts";
+import { ANTIGRAVITY_ASK_QUESTION_GUARD, appendProviderSystemPrompts } from "../server/tools.ts";
 
 test("real elapsed time accumulates across pause/resume and freezes on done", () => {
   const t0 = Date.parse("2026-12-01T10:00:00.000Z");
@@ -94,7 +102,13 @@ test("previous runs are archived cleanly when a new run starts", () => {
 });
 
 test("formatDuration formats Chinese and English durations cleanly", () => {
-  assert.equal(formatDuration(42_000, "zh-CN", true), "42 秒");
+  assert.equal(formatDuration(20_100, "zh-CN", true), "20.1 秒");
+  assert.equal(formatDuration(20_100, "en", true), "20.1s");
+  assert.equal(formatDuration(42_000, "zh-CN", true), "42.0 秒");
+  assert.equal(formatDuration(59_999, "zh-CN", true), "59.9 秒");
+  assert.equal(formatDuration(59_999, "en", true), "59.9s");
+  assert.equal(formatDuration(60_000, "zh-CN", true), "1 分钟");
+  assert.equal(formatDuration(60_000, "en", true), "1m");
   assert.equal(formatDuration(42_000, "zh-CN", false), "<1 分钟");
   assert.equal(formatDuration(192_000, "zh-CN", true), "3 分 12 秒");
   assert.equal(formatDuration(192_000, "en", true), "3m 12s");
@@ -602,4 +616,113 @@ test("localizeItemLabel translates default English labels in Chinese UI and keep
   assert.equal(localizeItemLabel("  ", "zh-CN"), "步骤");
   assert.equal(localizeItemLabel("Step", "en"), "Step");
   assert.equal(localizeItemLabel("  ", "en"), "Step");
+});
+
+test("formatStepDuration hides 0ms retroactive done steps and formats 0.1s precision under 60s", () => {
+  const zh = { elapsed: (d: string) => `已用 ${d}`, took: (d: string) => `耗时 ${d}` };
+  const en = { elapsed: (d: string) => d, took: (d: string) => d };
+
+  // Retroactively added done step (never timed): show nothing instead of "耗时 0.0 秒"
+  assert.equal(formatStepDuration("done", 0, "zh-CN", zh), "");
+  assert.equal(formatStepDuration("done", 0, "en", en), "");
+  // Sub-100ms completed step
+  assert.equal(formatStepDuration("done", 45, "zh-CN", zh), "耗时 <0.1 秒");
+  assert.equal(formatStepDuration("done", 45, "en", en), "<0.1s");
+  // Sub-60s completed step shows 0.1s precision
+  assert.equal(formatStepDuration("done", 20_140, "zh-CN", zh), "耗时 20.1 秒");
+  assert.equal(formatStepDuration("done", 20_140, "en", en), "20.1s");
+  // Working step under 60s shows 0.1s precision
+  assert.equal(formatStepDuration("working", 200, "zh-CN", zh), "已用 0.2 秒");
+  assert.equal(formatStepDuration("working", 200, "en", en), "0.2s");
+  assert.equal(formatStepDuration("working", 0, "zh-CN", zh), "已用 0.0 秒");
+  // Over 60s falls back to minutes/seconds
+  assert.equal(formatStepDuration("done", 75_000, "zh-CN", zh), "耗时 1 分 15 秒");
+  // Blocked & not_started
+  assert.equal(formatStepDuration("blocked", 0, "zh-CN", zh), "");
+  assert.equal(formatStepDuration("blocked", 15_300, "zh-CN", zh), "已用 15.3 秒");
+  assert.equal(formatStepDuration("not_started", 0, "zh-CN", zh), "");
+});
+
+test("liveTickIntervalMs uses 100ms while any active timer is under 60s and 1000ms once all exceed 60s", () => {
+  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const run = { elapsedMs: 0, activeSince: iso(0) };
+
+  // Run at 20s -> 100ms
+  assert.equal(liveTickIntervalMs(run, [], t0 + 20_000), 100);
+  // Run at 70s, no working step under 60s -> 1000ms
+  assert.equal(
+    liveTickIntervalMs(run, [{ status: "working", elapsedMs: 0, workingSince: iso(0) }], t0 + 70_000),
+    1000,
+  );
+  // Run at 70s, but a newly started working step is only 15s in -> 100ms
+  assert.equal(
+    liveTickIntervalMs(run, [{ status: "working", elapsedMs: 0, workingSince: iso(55) }], t0 + 70_000),
+    100,
+  );
+});
+
+test("resolveWaitsForLabel maps internal ticket IDs to visible 1-based step labels", () => {
+  const tickets = [
+    { id: "T01", status: "done" as const },
+    { id: "T02", status: "skipped" as const },
+    { id: "T03", status: "working" as const },
+    { id: "T04", status: "not_started" as const },
+  ];
+  assert.equal(resolveWaitsForLabel("T01", tickets, "步骤", "zh-CN"), "步骤 1");
+  assert.equal(resolveWaitsForLabel("T01, T03", tickets, "步骤", "zh-CN"), "步骤 1、步骤 2");
+  assert.equal(resolveWaitsForLabel("t03", tickets, "Step", "en"), "Step 2");
+  // Unknown / external dependency strings pass through unchanged
+  assert.equal(resolveWaitsForLabel("等待人工审批", tickets, "步骤", "zh-CN"), "等待人工审批");
+});
+
+test("waking a paused run via ticket.add/update resumes existing working steps' clocks together", () => {
+  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Parallel resume check" },
+    { type: "ticket.add", at: iso(0), id: "T01", title: "Step 1", status: "working" },
+    { type: "run.pause", at: iso(10), reason: "idle" },
+    // Wake the paused run by adding a second working step at t=40s
+    { type: "ticket.add", at: iso(40), id: "T02", title: "Step 2", status: "working" },
+  ];
+
+  // At t=55s: T01 worked 10s before pause + 15s after wake = 25s; T02 worked 15s.
+  const { dashboard } = reduceEvents(events, t0 + 55_000, 20);
+  const s1 = dashboard.tickets.find((t) => t.id === "T01")!;
+  const s2 = dashboard.tickets.find((t) => t.id === "T02")!;
+  assert.equal(ticketElapsedMs(s1, t0 + 55_000), 25_000);
+  assert.equal(ticketElapsedMs(s2, t0 + 55_000), 15_000);
+  assert.equal(runElapsedMs(dashboard.run!, t0 + 55_000), 25_000);
+});
+
+test("appendProviderSystemPrompts guards antigravity interactive sessions against ask_question without affecting other providers", () => {
+  assert.deepEqual(
+    appendProviderSystemPrompts({ provider: "antigravity", purpose: "interactive" }),
+    [ANTIGRAVITY_ASK_QUESTION_GUARD],
+  );
+  // Preserves existing prompts and avoids duplicates
+  assert.deepEqual(
+    appendProviderSystemPrompts({
+      provider: "antigravity",
+      purpose: "interactive",
+      appendSystemPrompt: ["existing"],
+    }),
+    ["existing", ANTIGRAVITY_ASK_QUESTION_GUARD],
+  );
+  assert.deepEqual(
+    appendProviderSystemPrompts({
+      provider: "antigravity",
+      purpose: "interactive",
+      appendSystemPrompt: [ANTIGRAVITY_ASK_QUESTION_GUARD],
+    }),
+    [ANTIGRAVITY_ASK_QUESTION_GUARD],
+  );
+  // Leaves history loads and other providers untouched
+  assert.equal(appendProviderSystemPrompts({ provider: "antigravity", purpose: "history" }), undefined);
+  assert.equal(appendProviderSystemPrompts({ provider: "claude", purpose: "interactive" }), undefined);
+  assert.deepEqual(
+    appendProviderSystemPrompts({ provider: "codex", purpose: "interactive", appendSystemPrompt: ["keep"] }),
+    ["keep"],
+  );
 });

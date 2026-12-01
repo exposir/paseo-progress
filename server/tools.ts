@@ -12,8 +12,8 @@ import {
   questionOptionSchema,
   ticketStatusSchema,
   type QuestionMode,
-} from "../shared/model";
-import { AGENT_ID_META_KEY } from "../shared/selection";
+} from "../shared/model.ts";
+import { AGENT_ID_META_KEY } from "../shared/selection.ts";
 import {
   runActivityAdd,
   runCommandArgs,
@@ -28,7 +28,7 @@ import {
   runTicketUpdate,
   type ActionResult,
   type ExecutionContext,
-} from "./engine";
+} from "./engine.ts";
 
 export interface RuntimeConfigReader {
   getConfig(): { questionMode: QuestionMode; staleMinutes: number };
@@ -61,7 +61,8 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
     defineAgentTool({
       name: "progress_start",
       title: "Progress: Start run",
-      description: "Start a new progress run for this workspace.",
+      description:
+        "Start a new progress run for this workspace. Immediately add planned steps right after start (first step working, remaining not_started) before doing the work so real elapsed durations are recorded accurately.",
       input: z.object({
         title: z.string().min(1),
         subtitle: z.string().optional(),
@@ -73,7 +74,7 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
       name: "progress_ticket_add",
       title: "Progress: Add step",
       description:
-        "Add a step/ticket to the active run. Real elapsed time is measured automatically when status is working; estimateMinutes is optional and ignored.",
+        "Add a step/ticket to the active run before starting its work (avoid adding steps retroactively as done, which records 0s). Only mark multiple steps as working at the same time when genuinely executing them in parallel. estimateMinutes is optional and ignored.",
       input: z.object({
         title: z.string().min(1),
         estimateMinutes: z.number().int().optional().describe("Optional compatibility field; ignored (real elapsed time is tracked instead)"),
@@ -204,13 +205,31 @@ export function stampAgentId(
     });
 }
 
+export const ANTIGRAVITY_ASK_QUESTION_GUARD =
+  "In Paseo's Antigravity ACP runtime, never call the built-in `ask_question` tool: it cannot render a picker UI here, dumps raw `- [1] (Recommended)` text, and leaves the turn stuck running so timers cannot auto-pause. Instead, ask clarifying questions concisely in normal prose (or use `progress_question_ask` when a Progress run is active so options render as clickable cards in the Progress panel) and end your turn normally.";
+
+export function appendProviderSystemPrompts(request: {
+  provider: string;
+  purpose?: "interactive" | "history";
+  appendSystemPrompt?: string[];
+}): string[] | undefined {
+  if (request.provider !== "antigravity" || request.purpose === "history") {
+    return request.appendSystemPrompt;
+  }
+  const existing = request.appendSystemPrompt ?? [];
+  if (existing.includes(ANTIGRAVITY_ASK_QUESTION_GUARD)) return existing;
+  return [...existing, ANTIGRAVITY_ASK_QUESTION_GUARD];
+}
+
 export function attachProgressTools(server: PluginServerContext, config: RuntimeConfigReader): void {
   const tools = buildProgressTools(config);
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     // Fire-and-forget per Paseo plugin contract: never await writes on an opening agent.
     stampAgentId(paseo, request.agentId, request.metadata);
+    const appendSystemPrompt = appendProviderSystemPrompts(request);
     return {
       ...request,
+      ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       tools: [...request.tools, ...tools],
       env: {
         ...request.env,

@@ -6,7 +6,14 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { answerQuestionRpc, getDashboardRpc, type WorkspaceStreamSummary } from "../shared/contracts";
 import { formatClock, formatDuration, formatRelativeTime } from "../shared/format";
 import { runElapsedMs, ticketElapsedMs, type Blocker, type Dashboard, type Question, type Ticket } from "../shared/model";
-import { buildProgressSegments, countWorkingSteps, localizeItemLabel } from "../shared/presentation";
+import {
+  buildProgressSegments,
+  countWorkingSteps,
+  formatStepDuration,
+  liveTickIntervalMs,
+  localizeItemLabel,
+  resolveWaitsForLabel,
+} from "../shared/presentation";
 import { extractFocusedAgentId } from "../shared/selection";
 import { useMessages, type Messages } from "./i18n";
 
@@ -21,7 +28,7 @@ export function ProgressPanel(props: PanelProps) {
   return <WorkspaceProgress key={`${props.host.id}:${props.workspaceId}`} {...props} />;
 }
 
-function useLiveNow(active: boolean, serverNowMs?: number): number {
+function useLiveNow(active: boolean, serverNowMs?: number, intervalMs = 1000): number {
   const [offsetMs, setOffsetMs] = useState(0);
   const [nowMs, setNowMs] = useState(() => serverNowMs ?? Date.now());
 
@@ -36,9 +43,9 @@ function useLiveNow(active: boolean, serverNowMs?: number): number {
     if (!active) return;
     const id = setInterval(() => {
       setNowMs(Date.now() + offsetMs);
-    }, 1000);
+    }, intervalMs);
     return () => clearInterval(id);
-  }, [active, offsetMs]);
+  }, [active, offsetMs, intervalMs]);
 
   return nowMs;
 }
@@ -111,7 +118,10 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
   const run = data?.dashboard.run ?? null;
   const isFinished = Boolean(run?.finishedAt);
   const isActivelyTicking = Boolean(run && !isFinished && run.activeSince && ownerRunning);
-  const liveNowMs = useLiveNow(isActivelyTicking, data?.serverNowMs);
+  const tickIntervalMs = isActivelyTicking
+    ? liveTickIntervalMs(run, data?.dashboard.tickets ?? [], data?.serverNowMs ?? Date.now())
+    : 1000;
+  const liveNowMs = useLiveNow(isActivelyTicking, data?.serverNowMs, tickIntervalMs);
   // If owner agent/workspace is idle on an unpaused legacy run, freeze display at last recorded event time.
   const frozenFallbackMs = data?.dashboard.updatedAt ? Date.parse(data.dashboard.updatedAt) : liveNowMs;
   const displayNowMs = isActivelyTicking || isFinished || !run?.activeSince ? liveNowMs : frozenFallbackMs;
@@ -194,7 +204,13 @@ function StreamSwitcher({
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
       {streams.map((s) => {
         const selected = s.streamKey === selectedKey;
-        const dotColor =
+        const statusIcon =
+          s.status === "running"
+            ? "Play"
+            : s.status === "paused"
+              ? "Pause"
+              : "CheckCircle2";
+        const statusColor =
           s.status === "running"
             ? colors.accent
             : s.status === "paused"
@@ -218,7 +234,7 @@ function StreamSwitcher({
               maxWidth: 210,
             }}
           >
-            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }} />
+            <Icon name={statusIcon} size={11} color={statusColor} />
             <Text
               numberOfLines={1}
               style={{
@@ -415,6 +431,7 @@ function DashboardBody({
                 color: isFinished ? colors.foreground : isPaused ? colors.statusWarning : colors.accent,
                 fontSize: 13,
                 fontWeight: "600",
+                fontVariant: ["tabular-nums"],
               }}
             >
               {isFinished ? m.totalDurationLabel(totalDurationText) : m.elapsedLabel(totalDurationText)}
@@ -563,6 +580,8 @@ function DashboardBody({
                   colors={colors}
                   m={m}
                   ticket={ticket}
+                  allTickets={dashboard.tickets}
+                  displayItemLabel={displayItemLabel}
                   stepNumber={stepNumber}
                   nowMs={nowMs}
                   isPaused={isPaused}
@@ -691,7 +710,7 @@ function SegmentedProgressBar({
         }
         if (seg.tone === "working" || seg.tone === "paused") {
           const activeColor = seg.tone === "paused" ? colors.statusWarning : colors.accent;
-          const fillWidth: `${number}%` = seg.indeterminate ? "28%" : `${seg.fillPercent}%`;
+          const fillWidth: `${number}%` = seg.indeterminate ? "100%" : `${seg.fillPercent}%`;
           return (
             <View
               key={seg.id}
@@ -710,7 +729,7 @@ function SegmentedProgressBar({
                     width: fillWidth,
                     height: "100%",
                     backgroundColor: activeColor,
-                    opacity: seg.indeterminate ? 0.45 : 0.85,
+                    opacity: seg.indeterminate ? 0.18 : 0.9,
                   }}
                 />
               ) : null}
@@ -770,6 +789,8 @@ function StepRow({
   colors,
   m,
   ticket,
+  allTickets,
+  displayItemLabel,
   stepNumber,
   nowMs,
   isPaused,
@@ -780,6 +801,8 @@ function StepRow({
   colors: Colors;
   m: Messages;
   ticket: Ticket;
+  allTickets: readonly Ticket[];
+  displayItemLabel: string;
   stepNumber: number | null;
   nowMs: number;
   isPaused: boolean;
@@ -788,14 +811,10 @@ function StepRow({
   onToggle(): void;
 }) {
   const elapsed = ticketElapsedMs(ticket, nowMs);
-  const durationLabel =
-    ticket.status === "working"
-      ? m.stepElapsed(formatDuration(elapsed, m.locale, true))
-      : ticket.status === "done"
-        ? m.stepTook(formatDuration(elapsed, m.locale, true))
-        : ticket.status === "blocked" && elapsed > 0
-          ? m.stepElapsed(formatDuration(elapsed, m.locale, true))
-          : "";
+  const durationLabel = formatStepDuration(ticket.status, elapsed, m.locale, {
+    elapsed: m.stepElapsed,
+    took: m.stepTook,
+  });
 
   const iconName =
     ticket.status === "done"
@@ -871,7 +890,9 @@ function StepRow({
             <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{m.stagePrefix(ticket.stage)}</Text>
           ) : null}
           {ticket.status === "not_started" && ticket.waitsFor ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{m.waitingFor(ticket.waitsFor)}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              {m.waitingFor(resolveWaitsForLabel(ticket.waitsFor, allTickets, displayItemLabel, m.locale))}
+            </Text>
           ) : null}
           {ticket.progress && (ticket.progress.detail || ticket.progress.percent !== undefined) ? (
             <Text style={{ color: colors.accent, fontSize: 12 }}>
@@ -888,9 +909,15 @@ function StepRow({
         {durationLabel ? (
           <Text
             style={{
-              color: ticket.status === "working" ? colors.accent : colors.foregroundMuted,
+              color:
+                ticket.status === "working"
+                  ? isPaused
+                    ? colors.statusWarning
+                    : colors.accent
+                  : colors.foregroundMuted,
               fontSize: 12,
               fontWeight: ticket.status === "working" ? "600" : "400",
+              fontVariant: ["tabular-nums"],
               marginTop: 1,
             }}
           >

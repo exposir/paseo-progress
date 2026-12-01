@@ -467,6 +467,11 @@ export function reduceEvents(
           run.activeSince = ev.at;
           run.pausedAt = undefined;
           run.pausedReason = undefined;
+          for (const existing of tickets) {
+            if (existing.status === "working" && !existing.workingSince) {
+              existing.workingSince = ev.at;
+            }
+          }
         }
         ticketSeq = trackSeq(ev.id, "T", ticketSeq);
         const isWorking = ev.status === "working";
@@ -498,6 +503,11 @@ export function reduceEvents(
           run.activeSince = ev.at;
           run.pausedAt = undefined;
           run.pausedReason = undefined;
+          for (const existing of tickets) {
+            if (existing.status === "working" && !existing.workingSince) {
+              existing.workingSince = ev.at;
+            }
+          }
         }
         const prevStatus = ticket.status;
         if (ev.status !== undefined && ev.status !== prevStatus) {

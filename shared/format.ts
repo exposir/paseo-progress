@@ -1,7 +1,8 @@
 export type Locale = "zh-CN" | "en";
 
 export function formatDuration(ms: number, locale: Locale = "zh-CN", showSeconds = false): string {
-  const safe = Math.max(0, Math.floor(ms / 1000));
+  const safeMs = Math.max(0, ms);
+  const safe = Math.floor(safeMs / 1000);
   const hours = Math.floor(safe / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const seconds = safe % 60;
@@ -9,12 +10,16 @@ export function formatDuration(ms: number, locale: Locale = "zh-CN", showSeconds
   if (locale === "zh-CN") {
     if (hours > 0) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
     if (minutes > 0) return showSeconds && minutes < 10 && seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`;
-    return showSeconds ? `${seconds} 秒` : "<1 分钟";
+    if (!showSeconds) return "<1 分钟";
+    const tenths = Math.min(599, Math.floor(safeMs / 100));
+    return `${(tenths / 10).toFixed(1)} 秒`;
   }
 
   if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
   if (minutes > 0) return showSeconds && minutes < 10 && seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-  return showSeconds ? `${seconds}s` : "<1m";
+  if (!showSeconds) return "<1m";
+  const tenths = Math.min(599, Math.floor(safeMs / 100));
+  return `${(tenths / 10).toFixed(1)}s`;
 }
 
 export function formatRelativeTime(iso: string, nowMs: number, locale: Locale = "zh-CN"): string {
