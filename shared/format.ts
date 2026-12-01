@@ -58,6 +58,7 @@ export function renderDashboardText(
       progress?: { percent?: number; eta?: string; detail?: string };
     }>;
     questions: { open: Array<{ id: string; title: string; recommend: string }> };
+    deliverables?: Array<{ id: string; title: string; target: string; ticketId?: string }>;
     blockers: Array<{ id: string; kind: string; title: string; reason: string }>;
     progress: { percent: number; doneCount: number; activeCount: number; elapsedMs: number };
   },
@@ -75,13 +76,14 @@ export function renderDashboardText(
     return lines.join("\n");
   }
   const { run, progress } = dashboard;
+  const label = run.itemLabel.toLowerCase();
+  const plural = progress.activeCount === 1 ? label : `${label}s`;
   lines.push(run.title);
   if (run.subtitle) lines.push(run.subtitle);
   const dur = formatDuration(progress.elapsedMs, "en", true);
+  lines.push(`${progress.doneCount} of ${progress.activeCount} ${plural} done (${progress.percent}%) · elapsed ${dur}`);
   if (run.finishedAt) {
     lines.push(`Finished (${dur}): ${run.outcome ?? "Done"}`);
-  } else {
-    lines.push(`${progress.doneCount}/${progress.activeCount} ${run.itemLabel.toLowerCase()}s done (${progress.percent}%) · elapsed ${dur}`);
   }
   if (dashboard.ticker) {
     lines.push(`Now: ${dashboard.ticker.text}`);
@@ -110,6 +112,12 @@ export function renderDashboardText(
       else if (t.progress?.percent !== undefined) extra.push(`${t.progress.percent}%`);
       const suffix = extra.length ? ` [${extra.join(", ")}]` : "";
       lines.push(`  ${t.id}  ${t.status.padEnd(11)} ${timeStr.padStart(7)}  ${t.title}${suffix}`);
+    }
+  }
+  if (dashboard.deliverables && dashboard.deliverables.length > 0) {
+    lines.push("", "Deliverables:");
+    for (const d of dashboard.deliverables) {
+      lines.push(`  ${d.id}  ${d.title} — ${d.target}`);
     }
   }
   return lines.join("\n");
