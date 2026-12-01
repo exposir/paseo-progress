@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { Platform } from "react-native";
 import { getAttentionRpc } from "../shared/contracts";
 import { formatDuration } from "../shared/format";
 
@@ -55,6 +56,13 @@ export function contributePills(client: PluginClientContext): () => void {
       const dur = formatDuration(snap.elapsedMs, "en", false);
       return {
         label: `${snap.doneCount}/${snap.activeCount} · ${dur}`,
+        icon: "ListChecks",
+        title: "Open Progress",
+      };
+    }
+    if (Platform.OS !== "web") {
+      return {
+        label: `${snap.doneCount}/${snap.activeCount}`,
         icon: "ListChecks",
         title: "Open Progress",
       };

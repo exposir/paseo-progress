@@ -4,6 +4,6 @@
   "description": "Live workspace progress dashboard with real elapsed time per step, open questions, and deliverables.",
   "media": [],
   "requirements": {
-    "paseo": ">=0.18.1"
+    "paseo": ">=0.16.0"
   }
 }

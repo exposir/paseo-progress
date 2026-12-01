@@ -4,7 +4,7 @@ Agents report runs, steps, blockers, open questions, deliverables, and live stat
 
 ## Setup
 
-Requires Paseo 0.18.1 or later and Node.js 22.18 or later on the daemon host. Enable Paseo agent tools in daemon configuration so agents receive the `progress_*` tools automatically when a session opens.
+Requires Paseo 0.16.0 or later and Node.js 22.18 or later on the daemon host. Enable Paseo agent tools in daemon configuration so agents receive the `progress_*` tools automatically when a session opens.
 
 Open the **Progress** tab in a workspace's Explorer drawer or press `Cmd+K` / `Ctrl+K` and select **Open Progress**.
 
