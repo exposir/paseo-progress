@@ -37,6 +37,7 @@ export const getDashboardRpc = defineRpc({
     workspaceDirectory: z.string().min(1),
     streamKey: z.string().optional(),
     focusedAgentId: z.string().optional(),
+    agentHasLiveFocus: z.boolean().optional(),
   }),
   output: z.object({
     configured: z.boolean(),

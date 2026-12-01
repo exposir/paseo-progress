@@ -6,6 +6,8 @@ export interface StreamSelectionInput {
   streams: readonly WorkspaceStreamSummary[];
   /** Last non-null focused Paseo agentId inside this workspace. */
   focusedAgentId: string | null;
+  /** True while an agent composer in this workspace currently holds focus. */
+  agentHasLiveFocus?: boolean;
   /** Stream explicitly clicked by the user in the switcher bar (cleared when focusedAgentId changes). */
   manualStreamKey: string | null;
 }
@@ -24,12 +26,16 @@ export function extractFocusedAgentId(
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-/** Resolves which progress stream to display as the user switches agent tabs or clicks switcher chips. */
+/** Resolves which progress stream to display as the user switches agent/terminal tabs or clicks switcher chips. */
 export function resolveSelectedStream(input: StreamSelectionInput): StreamSelectionResult {
-  const { streams, focusedAgentId, manualStreamKey } = input;
+  const { streams, focusedAgentId, agentHasLiveFocus = true, manualStreamKey } = input;
   if (manualStreamKey) {
     const manual = streams.find((s) => s.streamKey === manualStreamKey);
     if (manual) return { kind: "stream", streamKey: manual.streamKey };
+  }
+  if (!agentHasLiveFocus) {
+    const liveTerminal = streams.find((s) => s.agentId?.startsWith("term-") && s.status === "running");
+    if (liveTerminal) return { kind: "stream", streamKey: liveTerminal.streamKey };
   }
   if (focusedAgentId) {
     const matched = streams.find((s) => s.agentId === focusedAgentId);

@@ -29,7 +29,9 @@ export default function contribute(server: PluginServerContext) {
 
   const sweptWorkspaces = new Set<string>();
 
-  server.handle(getDashboardRpc, async ({ workspaceId, workspaceDirectory, streamKey, focusedAgentId }, { paseo }) => {
+  server.handle(
+    getDashboardRpc,
+    async ({ workspaceId, workspaceDirectory, streamKey, focusedAgentId, agentHasLiveFocus }, { paseo }) => {
     const nowMs = Date.now();
     if (!sweptWorkspaces.has(workspaceId)) {
       sweptWorkspaces.add(workspaceId);
@@ -56,6 +58,7 @@ export default function contribute(server: PluginServerContext) {
     const selection = resolveSelectedStream({
       streams: summaries,
       focusedAgentId: focusedAgentId ?? null,
+      agentHasLiveFocus: agentHasLiveFocus ?? false,
       manualStreamKey: streamKey ?? null,
     });
 

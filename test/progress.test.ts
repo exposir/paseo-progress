@@ -478,4 +478,66 @@ test("focus-following selection switches to focused agent tab and respects manua
     resolveSelectedStream({ streams, focusedAgentId: null, manualStreamKey: null }),
     { kind: "stream", streamKey: "ws-w1__agt-a1" },
   );
+
+  // When user switches away from Agent A to a Terminal tab running a live CLI task, surface the live terminal stream
+  const withTerminal = [
+    {
+      streamKey: "ws-w1__agt-term-t1",
+      agentId: "term-t1",
+      title: "Terminal agy task",
+      status: "running" as const,
+      doneCount: 1,
+      activeCount: 3,
+      elapsedMs: 5_000,
+      openQuestions: 0,
+      blockers: 0,
+      updatedAt: "2026-12-01T11:30:00.000Z",
+    },
+    ...streams,
+  ];
+  assert.deepEqual(
+    resolveSelectedStream({ streams: withTerminal, focusedAgentId: "a1", agentHasLiveFocus: false, manualStreamKey: null }),
+    { kind: "stream", streamKey: "ws-w1__agt-term-t1" },
+  );
+  // Clicking back on Agent A restores Agent A's stream
+  assert.deepEqual(
+    resolveSelectedStream({ streams: withTerminal, focusedAgentId: "a1", agentHasLiveFocus: true, manualStreamKey: null }),
+    { kind: "stream", streamKey: "ws-w1__agt-a1" },
+  );
+});
+
+test("CLI isolates Paseo terminal sessions via PASEO_TERMINAL_ID separately from Paseo agents", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-cli-term-"));
+  const stateDir = join(tmp, "state");
+  const sharedDir = join(tmp, "repo");
+  await mkdir(sharedDir, { recursive: true });
+  const cliEntry = resolve(import.meta.dirname, "..", "server", "cli.ts");
+
+  const runEnv = (extraEnv: Record<string, string>, args: string[]) => {
+    const cleanEnv: Record<string, string | undefined> = {
+      ...process.env,
+      XDG_STATE_HOME: stateDir,
+      PASEO_WORKSPACE_ID: "wks_ipp",
+      ...extraEnv,
+    };
+    if (!extraEnv.PASEO_AGENT_ID) delete cleanEnv.PASEO_AGENT_ID;
+    if (!extraEnv.PASEO_TERMINAL_ID) delete cleanEnv.PASEO_TERMINAL_ID;
+    const r = spawnSync(process.execPath, [cliEntry, ...args], { cwd: sharedDir, encoding: "utf8", env: cleanEnv });
+    assert.equal(r.status, 0, `cli failed: ${r.stdout} ${r.stderr}`);
+    return r.stdout;
+  };
+
+  try {
+    runEnv({ PASEO_AGENT_ID: "agt_1" }, ["start", "Agent Tab Task"]);
+    runEnv({ PASEO_TERMINAL_ID: "term_99" }, ["start", "Terminal Agy Task"]);
+
+    const agtOut = runEnv({ PASEO_AGENT_ID: "agt_1" }, ["show"]);
+    const termOut = runEnv({ PASEO_TERMINAL_ID: "term_99" }, ["show"]);
+    assert.match(agtOut, /Agent Tab Task/);
+    assert.doesNotMatch(agtOut, /Terminal Agy Task/);
+    assert.match(termOut, /Terminal Agy Task/);
+    assert.doesNotMatch(termOut, /Agent Tab Task/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

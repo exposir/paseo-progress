@@ -76,6 +76,7 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
       directory,
       selectedStreamKey ?? "auto",
       lastFocusedAgentId ?? "none",
+      Boolean(inWorkspaceFocusedAgentId),
     ],
     enabled: Boolean(directory),
     queryFn: () =>
@@ -84,6 +85,7 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
         workspaceDirectory: directory!,
         ...(selectedStreamKey ? { streamKey: selectedStreamKey } : {}),
         ...(lastFocusedAgentId ? { focusedAgentId: lastFocusedAgentId } : {}),
+        agentHasLiveFocus: Boolean(inWorkspaceFocusedAgentId),
       }),
     refetchOnMount: "always",
     refetchInterval: (q) => {
@@ -98,9 +100,12 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
     [data?.selectedStreamKey, data?.streams],
   );
   const ownerAgentStatus = useAgent(activeStream?.agentId ?? "__none__", (a) => a.status);
-  const ownerRunning = activeStream?.agentId && ownerAgentStatus !== null
-    ? ownerAgentStatus === "running"
-    : workspaceRunning;
+  const isTerminalStream = Boolean(activeStream?.agentId?.startsWith("term-"));
+  const ownerRunning = isTerminalStream
+    ? true
+    : activeStream?.agentId && ownerAgentStatus !== null
+      ? ownerAgentStatus === "running"
+      : workspaceRunning;
 
   const run = data?.dashboard.run ?? null;
   const isFinished = Boolean(run?.finishedAt);
