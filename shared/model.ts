@@ -1,0 +1,671 @@
+import { z } from "zod";
+
+export const TICKET_STATUSES = ["not_started", "working", "blocked", "done", "skipped"] as const;
+export type TicketStatus = (typeof TICKET_STATUSES)[number];
+export const ticketStatusSchema = z.enum(TICKET_STATUSES);
+
+export const DELIVERABLE_KINDS = ["file", "folder", "report", "screenshot", "link"] as const;
+export type DeliverableKind = (typeof DELIVERABLE_KINDS)[number];
+export const deliverableKindSchema = z.enum(DELIVERABLE_KINDS);
+
+export const QUESTION_MODES = ["stop", "work_around", "keep_building"] as const;
+export type QuestionMode = (typeof QUESTION_MODES)[number];
+export const questionModeSchema = z.enum(QUESTION_MODES);
+
+export const questionOptionSchema = z.object({
+  letter: z.string().min(1),
+  label: z.string().min(1),
+  consequence: z.string().optional(),
+});
+export type QuestionOption = z.infer<typeof questionOptionSchema>;
+
+export const fileRefSchema = z.object({
+  target: z.string().min(1),
+  label: z.string().optional(),
+});
+export type FileRef = z.infer<typeof fileRefSchema>;
+
+export const ticketProgressSchema = z.object({
+  percent: z.number().min(0).max(100).optional(),
+  eta: z.string().optional(),
+  detail: z.string().optional(),
+  at: z.string(),
+});
+export type TicketProgress = z.infer<typeof ticketProgressSchema>;
+
+export const progressEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("run.start"),
+    at: z.string(),
+    title: z.string().min(1),
+    subtitle: z.string().optional(),
+    itemLabel: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("run.finish"),
+    at: z.string(),
+    outcome: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("ticket.add"),
+    at: z.string(),
+    id: z.string().min(1),
+    title: z.string().min(1),
+    status: ticketStatusSchema.default("not_started"),
+    stage: z.string().optional(),
+    note: z.string().optional(),
+    waitsFor: z.string().optional(),
+    source: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("ticket.update"),
+    at: z.string(),
+    id: z.string().min(1),
+    status: ticketStatusSchema.optional(),
+    stage: z.string().optional(),
+    title: z.string().optional(),
+    note: z.string().optional(),
+    waitsFor: z.string().optional(),
+    source: z.string().optional(),
+    progress: z.union([z.number().min(0).max(100), z.literal("")]).optional(),
+    eta: z.string().optional(),
+    detail: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("ticket.remove"),
+    at: z.string(),
+    id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("question.ask"),
+    at: z.string(),
+    id: z.string().min(1),
+    title: z.string().min(1),
+    question: z.string().min(1),
+    options: z.array(questionOptionSchema).min(1),
+    recommend: z.string().min(1),
+    big: z.string().optional(),
+    background: z.string().optional(),
+    files: z.array(fileRefSchema).optional(),
+    ticketId: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("question.answer"),
+    at: z.string(),
+    id: z.string().min(1),
+    choice: z.string().min(1),
+    words: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("question.update"),
+    at: z.string(),
+    id: z.string().min(1),
+    recommend: z.string().optional(),
+    background: z.string().optional(),
+    question: z.string().optional(),
+    files: z.array(fileRefSchema).optional(),
+  }),
+  z.object({
+    type: z.literal("question.remove"),
+    at: z.string(),
+    id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("deliverable.add"),
+    at: z.string(),
+    id: z.string().min(1),
+    title: z.string().min(1),
+    target: z.string().min(1),
+    ticketId: z.string().optional(),
+    kind: deliverableKindSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("deliverable.remove"),
+    at: z.string(),
+    id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("activity.add"),
+    at: z.string(),
+    id: z.string().min(1),
+    text: z.string().min(1),
+    ticketId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("activity.remove"),
+    at: z.string(),
+    id: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("ticker.set"),
+    at: z.string(),
+    text: z.string(),
+    agentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("blocker.set"),
+    at: z.string(),
+    id: z.string().min(1),
+    reason: z.string().min(1),
+    ticketId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("blocker.clear"),
+    at: z.string(),
+    id: z.string().min(1),
+  }),
+]);
+export type ProgressEvent = z.infer<typeof progressEventSchema>;
+
+export const ticketHistoryEntrySchema = z.object({
+  at: z.string(),
+  status: ticketStatusSchema.optional(),
+  stage: z.string().optional(),
+  note: z.string().optional(),
+});
+export type TicketHistoryEntry = z.infer<typeof ticketHistoryEntrySchema>;
+
+export const ticketSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: ticketStatusSchema,
+  stage: z.string().optional(),
+  note: z.string().optional(),
+  waitsFor: z.string().optional(),
+  source: z.string().optional(),
+  agentId: z.string().optional(),
+  createdAt: z.string(),
+  startedAt: z.string().optional(),
+  completedAt: z.string().optional(),
+  workingSince: z.string().optional(),
+  elapsedMs: z.number().nonnegative(),
+  updatedAt: z.string(),
+  progress: ticketProgressSchema.optional(),
+  history: z.array(ticketHistoryEntrySchema),
+});
+export type Ticket = z.infer<typeof ticketSchema>;
+
+export const questionSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  question: z.string(),
+  options: z.array(questionOptionSchema),
+  recommend: z.string(),
+  big: z.string().optional(),
+  background: z.string().optional(),
+  files: z.array(fileRefSchema),
+  ticketId: z.string().optional(),
+  agentId: z.string().optional(),
+  askedAt: z.string(),
+  answer: z
+    .object({
+      choice: z.string(),
+      words: z.string().optional(),
+      at: z.string(),
+    })
+    .optional(),
+});
+export type Question = z.infer<typeof questionSchema>;
+
+export const deliverableSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  target: z.string(),
+  ticketId: z.string().optional(),
+  kind: deliverableKindSchema.optional(),
+  addedAt: z.string(),
+});
+export type Deliverable = z.infer<typeof deliverableSchema>;
+
+export const activitySchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  ticketId: z.string().optional(),
+  at: z.string(),
+});
+export type Activity = z.infer<typeof activitySchema>;
+
+export const blockerSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["blocked", "manual", "stale"]),
+  ticketId: z.string().optional(),
+  title: z.string(),
+  reason: z.string(),
+  since: z.string(),
+});
+export type Blocker = z.infer<typeof blockerSchema>;
+
+export const runHistorySummarySchema = z.object({
+  title: z.string(),
+  subtitle: z.string().optional(),
+  itemLabel: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  outcome: z.string().optional(),
+  doneCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  durationMs: z.number().nonnegative(),
+});
+export type RunHistorySummary = z.infer<typeof runHistorySummarySchema>;
+
+export const runStateSchema = z.object({
+  title: z.string(),
+  subtitle: z.string().optional(),
+  itemLabel: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  outcome: z.string().optional(),
+});
+export type RunState = z.infer<typeof runStateSchema>;
+
+export const dashboardSchema = z.object({
+  run: runStateSchema.nullable(),
+  updatedAt: z.string().nullable(),
+  ticker: z.object({ text: z.string(), since: z.string(), agentId: z.string().optional() }).nullable(),
+  tickets: z.array(ticketSchema),
+  questions: z.object({
+    open: z.array(questionSchema),
+    answered: z.array(questionSchema),
+  }),
+  deliverables: z.array(deliverableSchema),
+  activities: z.array(activitySchema),
+  blockers: z.array(blockerSchema),
+  progress: z.object({
+    percent: z.number().min(0).max(100),
+    doneCount: z.number().int().nonnegative(),
+    activeCount: z.number().int().nonnegative(),
+    totalCount: z.number().int().nonnegative(),
+    elapsedMs: z.number().nonnegative(),
+  }),
+  previousRuns: z.array(runHistorySummarySchema),
+});
+export type Dashboard = z.infer<typeof dashboardSchema>;
+
+export interface NextIds {
+  ticket: string;
+  question: string;
+  deliverable: string;
+  activity: string;
+  blocker: string;
+}
+
+export interface ReducedState {
+  dashboard: Dashboard;
+  nextIds: NextIds;
+}
+
+function parseMs(iso: string): number {
+  const value = Date.parse(iso);
+  return Number.isFinite(value) ? value : 0;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/** Real accumulated working time for a ticket, live while status === "working". */
+export function ticketElapsedMs(ticket: Pick<Ticket, "elapsedMs" | "workingSince">, nowMs: number): number {
+  if (!ticket.workingSince) return ticket.elapsedMs;
+  const delta = Math.max(0, nowMs - parseMs(ticket.workingSince));
+  return ticket.elapsedMs + delta;
+}
+
+/** Real total wall-clock duration of a run, live while active and frozen once finished. */
+export function runElapsedMs(run: Pick<RunState, "startedAt" | "finishedAt">, nowMs: number): number {
+  const endMs = run.finishedAt ? parseMs(run.finishedAt) : nowMs;
+  return Math.max(0, endMs - parseMs(run.startedAt));
+}
+
+function closeWorkingInterval(ticket: Ticket, at: string): void {
+  if (!ticket.workingSince) return;
+  const delta = Math.max(0, parseMs(at) - parseMs(ticket.workingSince));
+  ticket.elapsedMs += delta;
+  ticket.workingSince = undefined;
+}
+
+function summarizeRun(run: RunState, tickets: Ticket[], fallbackEndIso: string): RunHistorySummary {
+  const active = tickets.filter((t) => t.status !== "skipped");
+  const done = active.filter((t) => t.status === "done");
+  const endMs = parseMs(run.finishedAt ?? fallbackEndIso);
+  return {
+    title: run.title,
+    subtitle: run.subtitle,
+    itemLabel: run.itemLabel,
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+    outcome: run.outcome,
+    doneCount: done.length,
+    totalCount: active.length,
+    durationMs: Math.max(0, endMs - parseMs(run.startedAt)),
+  };
+}
+
+/** Pure deterministic fold of progress events into the current dashboard snapshot. */
+export function reduceEvents(
+  events: readonly ProgressEvent[],
+  nowMs: number = Date.now(),
+  staleMinutes: number = 20,
+): ReducedState {
+  let run: RunState | null = null;
+  let updatedAt: string | null = null;
+  let ticker: { text: string; since: string; agentId?: string } | null = null;
+  let tickets: Ticket[] = [];
+  let questions: Question[] = [];
+  let deliverables: Deliverable[] = [];
+  let activities: Activity[] = [];
+  let manualBlockers: Array<{ id: string; reason: string; ticketId?: string; since: string }> = [];
+  const previousRuns: RunHistorySummary[] = [];
+
+  let ticketSeq = 0;
+  let questionSeq = 0;
+  let deliverableSeq = 0;
+  let activitySeq = 0;
+  let blockerSeq = 0;
+
+  const trackSeq = (id: string, prefix: string, current: number): number => {
+    const m = new RegExp(`^${prefix}(\\d+)$`, "i").exec(id);
+    return m ? Math.max(current, Number(m[1])) : current;
+  };
+
+  for (const ev of events) {
+    updatedAt = ev.at;
+    switch (ev.type) {
+      case "run.start": {
+        if (run) {
+          previousRuns.unshift(summarizeRun(run, tickets, ev.at));
+        }
+        run = {
+          title: ev.title,
+          subtitle: ev.subtitle,
+          itemLabel: ev.itemLabel?.trim() || "Step",
+          startedAt: ev.at,
+        };
+        ticker = null;
+        tickets = [];
+        questions = [];
+        deliverables = [];
+        activities = [];
+        manualBlockers = [];
+        ticketSeq = 0;
+        questionSeq = 0;
+        deliverableSeq = 0;
+        activitySeq = 0;
+        blockerSeq = 0;
+        break;
+      }
+      case "run.finish": {
+        if (!run) break;
+        run.finishedAt = ev.at;
+        run.outcome = ev.outcome;
+        ticker = null;
+        for (const t of tickets) {
+          closeWorkingInterval(t, ev.at);
+          t.progress = undefined;
+        }
+        break;
+      }
+      case "ticket.add": {
+        ticketSeq = trackSeq(ev.id, "T", ticketSeq);
+        const isWorking = ev.status === "working";
+        const isDone = ev.status === "done" || ev.status === "skipped";
+        const ticket: Ticket = {
+          id: ev.id,
+          title: ev.title,
+          status: ev.status,
+          stage: ev.stage,
+          note: ev.note,
+          waitsFor: ev.waitsFor,
+          source: ev.source,
+          agentId: ev.agentId,
+          createdAt: ev.at,
+          startedAt: isWorking ? ev.at : undefined,
+          completedAt: isDone ? ev.at : undefined,
+          workingSince: isWorking ? ev.at : undefined,
+          elapsedMs: 0,
+          updatedAt: ev.at,
+          history: [{ at: ev.at, status: ev.status, stage: ev.stage, note: ev.note }],
+        };
+        tickets.push(ticket);
+        break;
+      }
+      case "ticket.update": {
+        const ticket = tickets.find((t) => t.id.toLowerCase() === ev.id.toLowerCase());
+        if (!ticket) break;
+        const prevStatus = ticket.status;
+        if (ev.status !== undefined && ev.status !== prevStatus) {
+          if (prevStatus === "working") {
+            closeWorkingInterval(ticket, ev.at);
+          }
+          ticket.status = ev.status;
+          if (ev.status === "working") {
+            ticket.startedAt ??= ev.at;
+            ticket.workingSince = ev.at;
+            ticket.completedAt = undefined;
+          } else if (ev.status === "done" || ev.status === "skipped") {
+            ticket.completedAt = ev.at;
+            ticket.progress = undefined;
+          }
+        }
+        if (ev.stage !== undefined) ticket.stage = ev.stage === "" ? undefined : ev.stage;
+        if (ev.title !== undefined) ticket.title = ev.title;
+        if (ev.note !== undefined) ticket.note = ev.note === "" ? undefined : ev.note;
+        if (ev.waitsFor !== undefined) ticket.waitsFor = ev.waitsFor === "" ? undefined : ev.waitsFor;
+        if (ev.source !== undefined) ticket.source = ev.source === "" ? undefined : ev.source;
+        if (ev.agentId !== undefined) ticket.agentId = ev.agentId;
+
+        if (ev.progress !== undefined || ev.eta !== undefined || ev.detail !== undefined) {
+          if (ticket.status !== "done" && ticket.status !== "skipped") {
+            const nextProg: TicketProgress = { ...(ticket.progress ?? { at: ev.at }), at: ev.at };
+            if (ev.progress !== undefined) nextProg.percent = ev.progress === "" ? undefined : ev.progress;
+            if (ev.eta !== undefined) nextProg.eta = ev.eta === "" ? undefined : ev.eta;
+            if (ev.detail !== undefined) nextProg.detail = ev.detail === "" ? undefined : ev.detail;
+            ticket.progress =
+              nextProg.percent === undefined && nextProg.eta === undefined && nextProg.detail === undefined
+                ? undefined
+                : nextProg;
+          }
+        }
+
+        ticket.updatedAt = ev.at;
+        if (ev.status !== undefined || ev.stage !== undefined || ev.note !== undefined) {
+          ticket.history.push({
+            at: ev.at,
+            status: ev.status,
+            stage: ev.stage === "" ? undefined : ev.stage,
+            note: ev.note === "" ? undefined : ev.note,
+          });
+        }
+        break;
+      }
+      case "ticket.remove": {
+        tickets = tickets.filter((t) => t.id.toLowerCase() !== ev.id.toLowerCase());
+        break;
+      }
+      case "question.ask": {
+        questionSeq = trackSeq(ev.id, "Q", questionSeq);
+        questions.push({
+          id: ev.id,
+          title: ev.title,
+          question: ev.question,
+          options: ev.options,
+          recommend: ev.recommend,
+          big: ev.big,
+          background: ev.background,
+          files: ev.files ?? [],
+          ticketId: ev.ticketId,
+          agentId: ev.agentId,
+          askedAt: ev.at,
+        });
+        break;
+      }
+      case "question.answer": {
+        const q = questions.find((item) => item.id.toLowerCase() === ev.id.toLowerCase());
+        if (!q) break;
+        q.answer = { choice: ev.choice, words: ev.words, at: ev.at };
+        break;
+      }
+      case "question.update": {
+        const q = questions.find((item) => item.id.toLowerCase() === ev.id.toLowerCase());
+        if (!q) break;
+        if (ev.recommend !== undefined) q.recommend = ev.recommend;
+        if (ev.background !== undefined) q.background = ev.background;
+        if (ev.question !== undefined) q.question = ev.question;
+        if (ev.files !== undefined) q.files = ev.files;
+        break;
+      }
+      case "question.remove": {
+        questions = questions.filter((item) => item.id.toLowerCase() !== ev.id.toLowerCase());
+        break;
+      }
+      case "deliverable.add": {
+        deliverableSeq = trackSeq(ev.id, "D", deliverableSeq);
+        deliverables.unshift({
+          id: ev.id,
+          title: ev.title,
+          target: ev.target,
+          ticketId: ev.ticketId,
+          kind: ev.kind,
+          addedAt: ev.at,
+        });
+        break;
+      }
+      case "deliverable.remove": {
+        deliverables = deliverables.filter((d) => d.id.toLowerCase() !== ev.id.toLowerCase());
+        break;
+      }
+      case "activity.add": {
+        activitySeq = trackSeq(ev.id, "A", activitySeq);
+        activities.unshift({
+          id: ev.id,
+          text: ev.text,
+          ticketId: ev.ticketId,
+          at: ev.at,
+        });
+        break;
+      }
+      case "activity.remove": {
+        activities = activities.filter((a) => a.id.toLowerCase() !== ev.id.toLowerCase());
+        break;
+      }
+      case "ticker.set": {
+        ticker = ev.text.trim() ? { text: ev.text.trim(), since: ev.at, agentId: ev.agentId } : null;
+        break;
+      }
+      case "blocker.set": {
+        blockerSeq = trackSeq(ev.id, "S", blockerSeq);
+        manualBlockers.push({ id: ev.id, reason: ev.reason, ticketId: ev.ticketId, since: ev.at });
+        break;
+      }
+      case "blocker.clear": {
+        manualBlockers = manualBlockers.filter((b) => b.id.toLowerCase() !== ev.id.toLowerCase());
+        break;
+      }
+    }
+  }
+
+  // Derive honest blockers (explicit blocked/manual, plus optional long inactivity alert).
+  const blockers: Blocker[] = [];
+  if (run && !run.finishedAt) {
+    for (const b of manualBlockers) {
+      const linked = b.ticketId ? tickets.find((t) => t.id === b.ticketId) : undefined;
+      blockers.push({
+        id: b.id,
+        kind: "manual",
+        ticketId: b.ticketId,
+        title: linked ? linked.title : run.title,
+        reason: b.reason,
+        since: b.since,
+      });
+    }
+    const staleThresholdMs = staleMinutes > 0 ? staleMinutes * 60_000 : 0;
+    for (const t of tickets) {
+      if (t.status === "blocked") {
+        blockers.push({
+          id: `blocked-${t.id}`,
+          kind: "blocked",
+          ticketId: t.id,
+          title: t.title,
+          reason: t.note ?? "Blocked",
+          since: t.updatedAt,
+        });
+      } else if (t.status === "working" && staleThresholdMs > 0) {
+        const silentMs = Math.max(0, nowMs - parseMs(t.updatedAt));
+        if (silentMs >= staleThresholdMs) {
+          blockers.push({
+            id: `stale-${t.id}`,
+            kind: "stale",
+            ticketId: t.id,
+            title: t.title,
+            reason: `stale:${staleMinutes}`,
+            since: t.updatedAt,
+          });
+        }
+      }
+    }
+  }
+
+  // Equal-weight step completion (plus smooth partial weight for real job-reported progress).
+  const activeTickets = tickets.filter((t) => t.status !== "skipped");
+  const doneTickets = activeTickets.filter((t) => t.status === "done");
+  const completedWeight = activeTickets.reduce((acc, t) => {
+    if (t.status === "done") return acc + 1;
+    if (t.status === "working" && t.progress?.percent !== undefined) {
+      return acc + Math.max(0, Math.min(1, t.progress.percent / 100));
+    }
+    return acc;
+  }, 0);
+  const percent = activeTickets.length > 0 ? Math.round((completedWeight / activeTickets.length) * 100) : 0;
+  const elapsedMs = run ? runElapsedMs(run, nowMs) : 0;
+
+  const openQuestions = questions.filter((q) => !q.answer);
+  const answeredQuestions = questions
+    .filter((q) => Boolean(q.answer))
+    .sort((a, b) => parseMs(b.answer!.at) - parseMs(a.answer!.at));
+
+  return {
+    dashboard: {
+      run,
+      updatedAt,
+      ticker,
+      tickets,
+      questions: { open: openQuestions, answered: answeredQuestions },
+      deliverables,
+      activities,
+      blockers,
+      progress: {
+        percent,
+        doneCount: doneTickets.length,
+        activeCount: activeTickets.length,
+        totalCount: tickets.length,
+        elapsedMs,
+      },
+      previousRuns: previousRuns.slice(0, 15),
+    },
+    nextIds: {
+      ticket: `T${pad2(ticketSeq + 1)}`,
+      question: `Q${questionSeq + 1}`,
+      deliverable: `D${deliverableSeq + 1}`,
+      activity: `A${activitySeq + 1}`,
+      blocker: `S${blockerSeq + 1}`,
+    },
+  };
+}
+
+export function unfinishedItems(dashboard: Dashboard): string[] {
+  const left: string[] = [];
+  for (const t of dashboard.tickets) {
+    if (t.status !== "done" && t.status !== "skipped") {
+      left.push(`${t.id} (${t.status})`);
+    }
+  }
+  for (const q of dashboard.questions.open) {
+    left.push(`${q.id} (unanswered)`);
+  }
+  for (const b of dashboard.blockers) {
+    if (b.kind === "manual") left.push(`${b.id} (blocker)`);
+  }
+  return left;
+}

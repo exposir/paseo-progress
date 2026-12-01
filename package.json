@@ -1,0 +1,50 @@
+{
+  "name": "@exposir/paseo-progress",
+  "version": "0.1.0",
+  "description": "Live Paseo workspace progress dashboard tracking real elapsed time instead of guessed estimates.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "exposir",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/exposir/paseo-progress.git"
+  },
+  "homepage": "https://github.com/exposir/paseo-progress",
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "progress",
+    "dashboard",
+    "elapsed-time"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "README.md",
+    "LICENSE",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^25.8.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "progress",
+  "name": "Progress",
+  "description": "Live workspace progress dashboard with real elapsed time per step, open questions, and deliverables.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}

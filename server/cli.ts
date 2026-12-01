@@ -1,0 +1,15 @@
+#!/usr/bin/env node
+import { runCommandArgs } from "./engine.ts";
+
+async function main(): Promise<void> {
+  const result = await runCommandArgs(process.argv.slice(2), {
+    cwd: process.cwd(),
+    agentId: process.env.PASEO_AGENT_ID || undefined,
+  });
+  if (result.text) {
+    (result.ok ? process.stdout : process.stderr).write(`${result.text}\n`);
+  }
+  process.exit(result.ok ? 0 : 1);
+}
+
+void main();
