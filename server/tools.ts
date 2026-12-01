@@ -187,8 +187,10 @@ export function attachProgressTools(server: PluginServerContext, config: Runtime
   server.addHook("agent.open.before", async ({ request }) => ({
     ...request,
     tools: [...request.tools, ...tools],
-    env: request.workspaceId
-      ? { ...request.env, PASEO_WORKSPACE_ID: request.workspaceId }
-      : request.env,
+    env: {
+      ...request.env,
+      PASEO_AGENT_ID: request.agentId,
+      ...(request.workspaceId ? { PASEO_WORKSPACE_ID: request.workspaceId } : {}),
+    },
   }));
 }

@@ -13,7 +13,8 @@
 | **时间展示** | 强制 Agent 事前拍脑袋填 `estimateMinutes`，展示 `已做分钟 / 预计总分钟` | 展示**真实已用时长**：顶部实时跳秒显示总耗时，每步右侧在 `working` 时显示实时已用、`done` 时定格实际耗时、`blocked` 时暂停累计、`not_started` 留空 |
 | **进度条计算** | 按猜出来的估时分钟数加权 | 按**步骤等权分段**（`完成步数 / 有效步数`），仅当训练/批处理等可量化任务主动上报 `--progress` 时做平滑占比 |
 | **“卡住”判定** | 只要超过 Agent 猜的估时（如 3 分钟）没更新就弹红框报“卡住”，频繁误报 | 取消按估时触发的逾期红框；仅对显式 `blocked`/手动 blocker 立刻提示，静默超时改用独立可配置阈值（默认 `20 分钟`，可在设置里调整或关闭） |
-| **多 Workspace 隔离** | 同一个本地仓库目录下开多个 Paseo Workspace 时，进度文件容易串台 | 全链路按 Paseo **`workspaceId`** 隔离（`ws-<workspaceId>.jsonl`），切换左侧同目录不同 Workspace 时右侧看板立即独立同步，互不干扰 |
+| **空闲 / 打断计时** | Agent 被中途打断或等待用户输入时，计时器仍持续空转，容易跑出失真耗时或误报逾期 | 挂接 Paseo `agent.turn.before` / `agent.turn.after` / `agent.close.after` / `agent.archive.after` 生命周期钩子，回合结束/中断/关闭时**自动暂停计时**并切为「已暂停」，继续对话时自动恢复累计，彻底剔除空闲等待时长 |
+| **多 Workspace 与多 Agent 隔离** | 同目录多 Workspace 或同 Workspace 内多 Agent 容易共用同一份文件、互相顶掉 | 全链路按 **`(workspaceId, agentId)`** 隔离（`ws-<workspaceId>__agt-<agentId>.jsonl`），自动注入 `PASEO_WORKSPACE_ID` 与 `PASEO_AGENT_ID`，Composer Pill 按 Agent 独立展示；同一 Workspace 存在多个任务时顶部自动出现轻量切换条 |
 | **Skill 目录安全** | 内置 `repairSkill()` 会把指向 `.../skills/paseo-progress` 的用户软链覆盖回默认副本，且顶部常驻“技能路径被占用”横幅 | 绝不写入或覆盖 `~/.agents/skills`、`~/.claude/skills`、`~/.gemini/config/skills`，界面零冗余横幅 |
 | **代码体量** | 包含内嵌 PDF/视频/HTML 预览器、迁移横幅等大量外围模块 | 精简 TypeScript + React Native 实现（约 1200 行代码），无多余运行时依赖，自带完整单元测试 |
 

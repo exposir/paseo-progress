@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, realpath } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import type { WorkspaceStreamSummary } from "../shared/contracts.ts";
 import { progressEventSchema, reduceEvents, type ProgressEvent, type ReducedState } from "../shared/model.ts";
 
 const STATE_FOLDER = "paseo-progress-v2";
@@ -21,10 +22,19 @@ export async function canonicalDirectory(inputDir: string): Promise<string> {
   }
 }
 
-export function workspaceKey(canonicalDir: string, workspaceId?: string | null): string {
-  const cleanId = workspaceId?.trim().replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
-  if (cleanId) {
-    return `ws-${cleanId.slice(0, 80)}`;
+function sanitizeId(raw: string | null | undefined, maxLen = 80): string {
+  return (raw?.trim().replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") ?? "").slice(0, maxLen);
+}
+
+export function workspaceKey(
+  canonicalDir: string,
+  workspaceId?: string | null,
+  agentId?: string | null,
+): string {
+  const cleanWs = sanitizeId(workspaceId, 80);
+  if (cleanWs) {
+    const cleanAgent = sanitizeId(agentId, 64);
+    return cleanAgent ? `ws-${cleanWs}__agt-${cleanAgent}` : `ws-${cleanWs}`;
   }
   const base = basename(canonicalDir).replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalDir).digest("hex").slice(0, 12);
@@ -34,10 +44,17 @@ export function workspaceKey(canonicalDir: string, workspaceId?: string | null):
 export async function progressFilePath(
   directory: string,
   workspaceId?: string | null,
-): Promise<{ root: string; file: string }> {
+  agentId?: string | null,
+): Promise<{ root: string; streamKey: string; file: string }> {
   const root = await canonicalDirectory(directory);
-  const file = join(stateRootDir(), `${workspaceKey(root, workspaceId)}.jsonl`);
-  return { root, file };
+  const streamKey = workspaceKey(root, workspaceId, agentId);
+  const file = join(stateRootDir(), `${streamKey}.jsonl`);
+  return { root, streamKey, file };
+}
+
+export function filePathForStreamKey(streamKey: string): string {
+  const safe = sanitizeId(streamKey, 160) || "workspace";
+  return join(stateRootDir(), `${safe}.jsonl`);
 }
 
 export async function readEvents(file: string): Promise<{ exists: boolean; events: ProgressEvent[] }> {
@@ -70,12 +87,108 @@ export async function appendEvent(file: string, event: ProgressEvent): Promise<v
   await appendFile(file, `${JSON.stringify(event)}\n`, "utf8");
 }
 
+export interface LoadOptions {
+  workspaceId?: string | null;
+  agentId?: string | null;
+  streamKey?: string | null;
+  nowMs?: number;
+  staleMinutes?: number;
+}
+
 export async function loadState(
   directory: string,
-  options: { workspaceId?: string | null; nowMs?: number; staleMinutes?: number } = {},
-): Promise<{ exists: boolean; root: string; file: string; state: ReducedState }> {
-  const { root, file } = await progressFilePath(directory, options.workspaceId);
+  options: LoadOptions = {},
+): Promise<{ exists: boolean; root: string; streamKey: string; file: string; state: ReducedState }> {
+  const root = await canonicalDirectory(directory);
+  const streamKey = options.streamKey?.trim()
+    ? sanitizeId(options.streamKey, 160)
+    : workspaceKey(root, options.workspaceId, options.agentId);
+  const file = join(stateRootDir(), `${streamKey}.jsonl`);
   const { exists, events } = await readEvents(file);
   const state = reduceEvents(events, options.nowMs ?? Date.now(), options.staleMinutes ?? 20);
-  return { exists, root, file, state };
+  return { exists, root, streamKey, file, state };
+}
+
+export interface LoadedWorkspaceStream {
+  summary: WorkspaceStreamSummary;
+  file: string;
+  state: ReducedState;
+}
+
+const STATUS_RANK: Record<WorkspaceStreamSummary["status"], number> = {
+  running: 0,
+  paused: 1,
+  finished: 2,
+};
+
+/** Discovers every active/historical progress stream belonging to a Paseo workspace. */
+export async function listWorkspaceStreams(
+  directory: string,
+  workspaceId: string,
+  options: { nowMs?: number; staleMinutes?: number } = {},
+): Promise<LoadedWorkspaceStream[]> {
+  const cleanWs = sanitizeId(workspaceId, 80);
+  if (!cleanWs) return [];
+
+  let entries: string[];
+  try {
+    entries = await readdir(stateRootDir());
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+
+  const exactFile = `ws-${cleanWs}.jsonl`;
+  const agentPrefix = `ws-${cleanWs}__agt-`;
+  const matching = entries.filter(
+    (name) => name === exactFile || (name.startsWith(agentPrefix) && name.endsWith(".jsonl")),
+  );
+
+  const nowMs = options.nowMs ?? Date.now();
+  const staleMinutes = options.staleMinutes ?? 20;
+  const loaded: LoadedWorkspaceStream[] = [];
+
+  for (const name of matching) {
+    const streamKey = name.slice(0, -".jsonl".length);
+    const file = join(stateRootDir(), name);
+    const { exists, events } = await readEvents(file);
+    if (!exists || events.length === 0) continue;
+    const state = reduceEvents(events, nowMs, staleMinutes);
+    const run = state.dashboard.run;
+    if (!run) continue;
+
+    const status: WorkspaceStreamSummary["status"] = run.finishedAt
+      ? "finished"
+      : run.activeSince
+        ? "running"
+        : "paused";
+    const agentFromName = name.startsWith(agentPrefix)
+      ? streamKey.slice(`ws-${cleanWs}__agt-`.length)
+      : null;
+
+    loaded.push({
+      file,
+      state,
+      summary: {
+        streamKey,
+        agentId: run.agentId ?? agentFromName,
+        title: run.title,
+        status,
+        doneCount: state.dashboard.progress.doneCount,
+        activeCount: state.dashboard.progress.activeCount,
+        elapsedMs: state.dashboard.progress.elapsedMs,
+        openQuestions: state.dashboard.questions.open.length,
+        blockers: state.dashboard.blockers.length,
+        updatedAt: state.dashboard.updatedAt ?? run.startedAt,
+      },
+    });
+  }
+
+  loaded.sort((a, b) => {
+    const rankDiff = STATUS_RANK[a.summary.status] - STATUS_RANK[b.summary.status];
+    if (rankDiff !== 0) return rankDiff;
+    return Date.parse(b.summary.updatedAt) - Date.parse(a.summary.updatedAt);
+  });
+
+  return loaded;
 }

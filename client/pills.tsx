@@ -68,7 +68,7 @@ export function contributePills(client: PluginClientContext): () => void {
     for (const agent of agents) {
       const wsId = agent.workspaceId;
       if (!wsId) continue;
-      const spec = computePill(snapshots.get(wsId));
+      const spec = computePill(snapshots.get(agent.id));
       if (!spec) continue;
       seen.add(agent.id);
       const existing = pills.get(agent.id);
@@ -127,20 +127,21 @@ export function contributePills(client: PluginClientContext): () => void {
         return wrapped.agent ?? wrapped;
       });
 
-      const activeWorkspaceIds = new Set(
-        agents.map((a) => a.workspaceId).filter((id): id is string => Boolean(id && workspaces.has(id))),
+      const activeAgents = agents.filter((a): a is { id: string; workspaceId: string } =>
+        Boolean(a.workspaceId && workspaces.has(a.workspaceId)),
       );
 
       await Promise.all(
-        [...activeWorkspaceIds].map(async (wsId) => {
-          const ws = workspaces.get(wsId);
+        activeAgents.map(async (agent) => {
+          const ws = workspaces.get(agent.workspaceId);
           if (!ws) return;
           try {
             const res = await client.rpc(getAttentionRpc, {
-              workspaceId: wsId,
+              workspaceId: agent.workspaceId,
               workspaceDirectory: ws.directory,
+              agentId: agent.id,
             });
-            if (!stopped) snapshots.set(wsId, res);
+            if (!stopped) snapshots.set(agent.id, res);
           } catch {
             // Retry on next poll.
           }

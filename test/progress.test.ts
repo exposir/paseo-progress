@@ -18,7 +18,7 @@ import {
   runTicketAdd,
   runTicketUpdate,
 } from "../server/engine.ts";
-import { loadState, workspaceKey } from "../server/store.ts";
+import { listWorkspaceStreams, loadState, workspaceKey } from "../server/store.ts";
 
 test("real elapsed time accumulates across pause/resume and freezes on done", () => {
   const t0 = Date.parse("2026-12-01T10:00:00.000Z");
@@ -313,7 +313,7 @@ test("runPause and runResume are idempotent and scoped to owning agentId", async
     assert.equal(await runPause(owner, "idle"), false);
 
     clock += 600_000;
-    const whilePaused = await loadState(workDir, { workspaceId: "wks_pause", nowMs: clock });
+    const whilePaused = await loadState(workDir, { workspaceId: "wks_pause", agentId: "agt_owner", nowMs: clock });
     assert.equal(whilePaused.state.dashboard.progress.elapsedMs, 30_000);
 
     // Bystander starting a turn does NOT resume owner's run; owner does
@@ -322,11 +322,98 @@ test("runPause and runResume are idempotent and scoped to owning agentId", async
     assert.equal(await runResume(owner), false);
 
     clock += 10_000;
-    const afterResume = await loadState(workDir, { workspaceId: "wks_pause", nowMs: clock });
+    const afterResume = await loadState(workDir, { workspaceId: "wks_pause", agentId: "agt_owner", nowMs: clock });
     assert.equal(afterResume.state.dashboard.progress.elapsedMs, 40_000);
   } finally {
     if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("multiple agents in the same workspace stay isolated and sort running > paused > finished", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-multi-agent-"));
+  const stateDir = join(tmp, "state");
+  const workDir = join(tmp, "ai-home");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-01T11:00:00.000Z");
+    const agtFinished = { cwd: workDir, workspaceId: "wks_ipp", agentId: "agt_done", now: () => new Date(clock) };
+    const agtPaused = { cwd: workDir, workspaceId: "wks_ipp", agentId: "agt_paused", now: () => new Date(clock) };
+    const agtRunning = { cwd: workDir, workspaceId: "wks_ipp", agentId: "agt_live", now: () => new Date(clock) };
+
+    // 1. Finished agent
+    assert.equal((await runStart(agtFinished, { title: "Completed check" })).ok, true);
+    assert.equal((await runTicketAdd(agtFinished, { title: "Step 01", status: "done" })).ok, true);
+    clock += 10_000;
+    assert.equal((await runFinish(agtFinished, { outcome: "OK" })).ok, true);
+
+    // 2. Paused agent (interrupted mid-work)
+    clock += 5_000;
+    assert.equal((await runStart(agtPaused, { title: "CR reviewer task" })).ok, true);
+    assert.equal((await runTicketAdd(agtPaused, { title: "Step 01: Query CRs", status: "working" })).ok, true);
+    clock += 20_000;
+    assert.equal(await runPause(agtPaused, "canceled"), true);
+
+    // 3. Actively running agent in the same workspace
+    clock += 5_000;
+    assert.equal((await runStart(agtRunning, { title: "Live alarm debug" })).ok, true);
+    assert.equal((await runTicketAdd(agtRunning, { title: "Step 01: Inspect SLS", status: "working" })).ok, true);
+    clock += 15_000;
+
+    const streams = await listWorkspaceStreams(workDir, "wks_ipp", { nowMs: clock });
+    assert.equal(streams.length, 3);
+    assert.deepEqual(
+      streams.map((s) => [s.summary.agentId, s.summary.status, s.summary.title]),
+      [
+        ["agt_live", "running", "Live alarm debug"],
+        ["agt_paused", "paused", "CR reviewer task"],
+        ["agt_done", "finished", "Completed check"],
+      ],
+    );
+    // Paused agent stays frozen at 20s even though live agent kept running
+    assert.equal(streams[1].summary.elapsedMs, 20_000);
+    assert.equal(streams[0].summary.elapsedMs, 15_000);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CLI isolates multiple agents inside the same workspace via PASEO_WORKSPACE_ID + PASEO_AGENT_ID", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-cli-agt-"));
+  const stateDir = join(tmp, "state");
+  const sharedDir = join(tmp, "repo");
+  await mkdir(sharedDir, { recursive: true });
+  const cliEntry = resolve(import.meta.dirname, "..", "server", "cli.ts");
+
+  const runCli = (agentId: string, args: string[]) => {
+    const r = spawnSync(process.execPath, [cliEntry, ...args], {
+      cwd: sharedDir,
+      encoding: "utf8",
+      env: { ...process.env, XDG_STATE_HOME: stateDir, PASEO_WORKSPACE_ID: "wks_same", PASEO_AGENT_ID: agentId },
+    });
+    assert.equal(r.status, 0, `cli failed: ${r.stdout} ${r.stderr}`);
+    return r.stdout;
+  };
+
+  try {
+    runCli("agt_one", ["start", "Agent One Task"]);
+    runCli("agt_one", ["ticket", "add", "Step 01: One", "--status", "working"]);
+
+    runCli("agt_two", ["start", "Agent Two Task"]);
+    runCli("agt_two", ["ticket", "add", "Step 01: Two", "--status", "working"]);
+
+    const showOne = runCli("agt_one", ["show"]);
+    const showTwo = runCli("agt_two", ["show"]);
+    assert.match(showOne, /Agent One Task/);
+    assert.doesNotMatch(showOne, /Agent Two Task/);
+    assert.match(showTwo, /Agent Two Task/);
+    assert.doesNotMatch(showTwo, /Agent One Task/);
+  } finally {
     await rm(tmp, { recursive: true, force: true });
   }
 });

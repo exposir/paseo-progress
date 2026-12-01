@@ -16,16 +16,33 @@ export const progressSettings = defineSettings({
   }),
 });
 
+export const workspaceStreamSummarySchema = z.object({
+  streamKey: z.string(),
+  agentId: z.string().nullable(),
+  title: z.string(),
+  status: z.enum(["running", "paused", "finished"]),
+  doneCount: z.number().int().nonnegative(),
+  activeCount: z.number().int().nonnegative(),
+  elapsedMs: z.number().nonnegative(),
+  openQuestions: z.number().int().nonnegative(),
+  blockers: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+});
+export type WorkspaceStreamSummary = z.infer<typeof workspaceStreamSummarySchema>;
+
 export const getDashboardRpc = defineRpc({
   name: "progress.dashboard.get",
   input: z.object({
     workspaceId: z.string(),
     workspaceDirectory: z.string().min(1),
+    streamKey: z.string().optional(),
   }),
   output: z.object({
     configured: z.boolean(),
     root: z.string(),
     file: z.string(),
+    selectedStreamKey: z.string().nullable(),
+    streams: z.array(workspaceStreamSummarySchema),
     serverNowMs: z.number(),
     staleMinutes: z.number().int().nonnegative(),
     questionMode: questionModeSchema,
@@ -38,6 +55,7 @@ export const getAttentionRpc = defineRpc({
   input: z.object({
     workspaceId: z.string(),
     workspaceDirectory: z.string().min(1),
+    agentId: z.string().optional(),
   }),
   output: z.object({
     configured: z.boolean(),
@@ -56,6 +74,7 @@ export const answerQuestionRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().optional(),
     workspaceDirectory: z.string().min(1),
+    streamKey: z.string().optional(),
     questionId: z.string().min(1),
     choice: z.string().min(1),
     words: z.string().optional(),

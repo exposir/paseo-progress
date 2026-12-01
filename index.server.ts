@@ -1,8 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { answerQuestionRpc, getAttentionRpc, getDashboardRpc, progressSettings } from "./shared/contracts";
-import type { PauseReason, QuestionMode } from "./shared/model";
+import { reduceEvents, type PauseReason, type QuestionMode } from "./shared/model";
 import { runPause, runQuestionAnswer, runResume } from "./server/engine";
-import { loadState } from "./server/store";
+import { canonicalDirectory, listWorkspaceStreams, loadState, progressFilePath } from "./server/store";
 import { attachProgressTools } from "./server/tools";
 
 export default function contribute(server: PluginServerContext) {
@@ -26,35 +26,58 @@ export default function contribute(server: PluginServerContext) {
     getConfig: () => ({ questionMode, staleMinutes }),
   };
 
-  server.handle(getDashboardRpc, async ({ workspaceId, workspaceDirectory }) => {
+  server.handle(getDashboardRpc, async ({ workspaceId, workspaceDirectory, streamKey }) => {
     const nowMs = Date.now();
-    const { exists, root, file, state } = await loadState(workspaceDirectory, {
-      workspaceId,
-      nowMs,
-      staleMinutes,
-    });
+    const root = await canonicalDirectory(workspaceDirectory);
+    const streams = await listWorkspaceStreams(workspaceDirectory, workspaceId, { nowMs, staleMinutes });
+    if (streams.length === 0) {
+      const fallback = await progressFilePath(workspaceDirectory, workspaceId);
+      return {
+        configured: false,
+        root,
+        file: fallback.file,
+        selectedStreamKey: null,
+        streams: [],
+        serverNowMs: nowMs,
+        staleMinutes,
+        questionMode,
+        dashboard: reduceEvents([], nowMs, staleMinutes).dashboard,
+      };
+    }
+
+    const selected = (streamKey ? streams.find((s) => s.summary.streamKey === streamKey) : undefined) ?? streams[0];
     return {
-      configured: exists && state.dashboard.run !== null,
+      configured: true,
       root,
-      file,
+      file: selected.file,
+      selectedStreamKey: selected.summary.streamKey,
+      streams: streams.map((s) => s.summary),
       serverNowMs: nowMs,
       staleMinutes,
       questionMode,
-      dashboard: state.dashboard,
+      dashboard: selected.state.dashboard,
     };
   });
 
-  server.handle(getAttentionRpc, async ({ workspaceId, workspaceDirectory }) => {
+  server.handle(getAttentionRpc, async ({ workspaceId, workspaceDirectory, agentId }) => {
     const nowMs = Date.now();
-    const { exists, state } = await loadState(workspaceDirectory, {
+    let loaded = await loadState(workspaceDirectory, {
       workspaceId,
+      agentId,
       nowMs,
       staleMinutes,
     });
-    const { run, progress, questions, blockers } = state.dashboard;
+    if ((!loaded.exists || !loaded.state.dashboard.run) && agentId) {
+      loaded = await loadState(workspaceDirectory, {
+        workspaceId,
+        nowMs,
+        staleMinutes,
+      });
+    }
+    const { run, progress, questions, blockers } = loaded.state.dashboard;
     return {
-      configured: exists && run !== null,
-      active: Boolean(run && !run.finishedAt),
+      configured: loaded.exists && run !== null,
+      active: Boolean(run && !run.finishedAt && run.activeSince),
       doneCount: progress.doneCount,
       activeCount: progress.activeCount,
       elapsedMs: progress.elapsedMs,
@@ -66,9 +89,9 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(
     answerQuestionRpc,
-    async ({ workspaceId, workspaceDirectory, questionId, choice, words, agentId }, { paseo }) => {
+    async ({ workspaceId, workspaceDirectory, streamKey, questionId, choice, words, agentId }, { paseo }) => {
       const res = await runQuestionAnswer(
-        { cwd: workspaceDirectory, workspaceId, questionMode, staleMinutes },
+        { cwd: workspaceDirectory, workspaceId, agentId, streamKey, questionMode, staleMinutes },
         { id: questionId, choice, words },
       );
       let sentToAgent = false;

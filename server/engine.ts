@@ -18,6 +18,7 @@ export interface ExecutionContext {
   cwd: string;
   workspaceId?: string;
   agentId?: string;
+  streamKey?: string;
   questionMode?: QuestionMode;
   staleMinutes?: number;
   now?: () => Date;
@@ -26,6 +27,8 @@ export interface ExecutionContext {
 function loadCtx(ctx: ExecutionContext, now: Date) {
   return loadState(ctx.cwd, {
     workspaceId: ctx.workspaceId,
+    agentId: ctx.agentId,
+    streamKey: ctx.streamKey,
     nowMs: now.getTime(),
     staleMinutes: ctx.staleMinutes ?? 20,
   });
@@ -129,11 +132,18 @@ export async function runStart(
 
 export async function runPause(ctx: ExecutionContext, reason: PauseReason = "idle"): Promise<boolean> {
   const now = ctx.now?.() ?? new Date();
-  const { exists, file, state } = await loadCtx(ctx, now);
-  const run = state.dashboard.run;
-  if (!exists || !run || run.finishedAt || !run.activeSince) return false;
+  let loaded = await loadCtx(ctx, now);
+  if ((!loaded.exists || !loaded.state.dashboard.run) && ctx.workspaceId && ctx.agentId && !ctx.streamKey) {
+    loaded = await loadState(ctx.cwd, {
+      workspaceId: ctx.workspaceId,
+      nowMs: now.getTime(),
+      staleMinutes: ctx.staleMinutes ?? 20,
+    });
+  }
+  const run = loaded.state.dashboard.run;
+  if (!loaded.exists || !run || run.finishedAt || !run.activeSince) return false;
   if (run.agentId && ctx.agentId && run.agentId !== ctx.agentId) return false;
-  await appendEvent(file, {
+  await appendEvent(loaded.file, {
     type: "run.pause",
     at: now.toISOString(),
     reason,
@@ -144,11 +154,18 @@ export async function runPause(ctx: ExecutionContext, reason: PauseReason = "idl
 
 export async function runResume(ctx: ExecutionContext): Promise<boolean> {
   const now = ctx.now?.() ?? new Date();
-  const { exists, file, state } = await loadCtx(ctx, now);
-  const run = state.dashboard.run;
-  if (!exists || !run || run.finishedAt || run.activeSince) return false;
+  let loaded = await loadCtx(ctx, now);
+  if ((!loaded.exists || !loaded.state.dashboard.run) && ctx.workspaceId && ctx.agentId && !ctx.streamKey) {
+    loaded = await loadState(ctx.cwd, {
+      workspaceId: ctx.workspaceId,
+      nowMs: now.getTime(),
+      staleMinutes: ctx.staleMinutes ?? 20,
+    });
+  }
+  const run = loaded.state.dashboard.run;
+  if (!loaded.exists || !run || run.finishedAt || run.activeSince) return false;
   if (run.agentId && ctx.agentId && run.agentId !== ctx.agentId) return false;
-  await appendEvent(file, {
+  await appendEvent(loaded.file, {
     type: "run.resume",
     at: now.toISOString(),
     agentId: ctx.agentId,

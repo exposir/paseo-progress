@@ -1,9 +1,9 @@
-import { type PluginWorkspacePanelProps, useRpc, useWorkspace } from "@getpaseo/plugin/client";
+import { type PluginWorkspacePanelProps, useAgent, useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { answerQuestionRpc, getDashboardRpc } from "../shared/contracts";
+import { answerQuestionRpc, getDashboardRpc, type WorkspaceStreamSummary } from "../shared/contracts";
 import { formatClock, formatDuration, formatRelativeTime } from "../shared/format";
 import { runElapsedMs, ticketElapsedMs, type Blocker, type Dashboard, type Question, type Ticket } from "../shared/model";
 import { useMessages, type Messages } from "./i18n";
@@ -46,25 +46,40 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
   const colors = theme.colors;
   const directory = useWorkspace(workspaceId, (ws) => ws.directory);
   const workspaceRunning = useWorkspace(workspaceId, (ws) => ws.status === "running") ?? false;
+  const [selectedStreamKey, setSelectedStreamKey] = useState<string | undefined>(undefined);
   const fetchDashboard = useRpc(getDashboardRpc);
 
   const query = useQuery({
-    queryKey: ["progress-v2", "dashboard", host.id, workspaceId, directory],
+    queryKey: ["progress-v2", "dashboard", host.id, workspaceId, directory, selectedStreamKey ?? "auto"],
     enabled: Boolean(directory),
-    queryFn: () => fetchDashboard({ workspaceId, workspaceDirectory: directory! }),
+    queryFn: () =>
+      fetchDashboard({
+        workspaceId,
+        workspaceDirectory: directory!,
+        ...(selectedStreamKey ? { streamKey: selectedStreamKey } : {}),
+      }),
     refetchOnMount: "always",
     refetchInterval: (q) => {
       const r = q.state.data?.dashboard.run;
-      return r && !r.finishedAt && r.activeSince && workspaceRunning ? 2000 : 4000;
+      return r && !r.finishedAt && r.activeSince ? 2000 : 4000;
     },
   });
 
   const data = query.data;
+  const activeStream = useMemo(
+    () => data?.streams.find((s) => s.streamKey === data.selectedStreamKey) ?? null,
+    [data?.selectedStreamKey, data?.streams],
+  );
+  const ownerAgentStatus = useAgent(activeStream?.agentId ?? "__none__", (a) => a.status);
+  const ownerRunning = activeStream?.agentId && ownerAgentStatus !== null
+    ? ownerAgentStatus === "running"
+    : workspaceRunning;
+
   const run = data?.dashboard.run ?? null;
   const isFinished = Boolean(run?.finishedAt);
-  const isActivelyTicking = Boolean(run && !isFinished && run.activeSince && workspaceRunning);
+  const isActivelyTicking = Boolean(run && !isFinished && run.activeSince && ownerRunning);
   const liveNowMs = useLiveNow(isActivelyTicking, data?.serverNowMs);
-  // If workspace is idle on an unpaused legacy run, freeze display at last recorded event time.
+  // If owner agent/workspace is idle on an unpaused legacy run, freeze display at last recorded event time.
   const frozenFallbackMs = data?.dashboard.updatedAt ? Date.parse(data.dashboard.updatedAt) : liveNowMs;
   const displayNowMs = isActivelyTicking || isFinished || !run?.activeSince ? liveNowMs : frozenFallbackMs;
   const pad = layout.compact ? 12 : 16;
@@ -102,6 +117,15 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
         <EmptyView colors={colors} m={m} openSettings={openSettings} />
       ) : null}
 
+      {data && data.streams.length > 1 ? (
+        <StreamSwitcher
+          colors={colors}
+          streams={data.streams}
+          selectedKey={data.selectedStreamKey}
+          onSelect={(key) => setSelectedStreamKey(key)}
+        />
+      ) : null}
+
       {data && data.configured && data.dashboard.run ? (
         <DashboardBody
           colors={colors}
@@ -109,14 +133,76 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
           dashboard={data.dashboard}
           nowMs={displayNowMs}
           relativeNowMs={liveNowMs}
-          isPaused={Boolean(!isFinished && (!run?.activeSince || !workspaceRunning))}
+          isPaused={Boolean(!isFinished && (!run?.activeSince || !ownerRunning))}
           staleMinutes={data.staleMinutes}
+          streamKey={data.selectedStreamKey ?? undefined}
           workspaceDirectory={data.root}
           hostId={host.id}
           workspaceId={workspaceId}
           openSettings={openSettings}
         />
       ) : null}
+    </ScrollView>
+  );
+}
+
+function StreamSwitcher({
+  colors,
+  streams,
+  selectedKey,
+  onSelect,
+}: {
+  colors: Colors;
+  streams: WorkspaceStreamSummary[];
+  selectedKey: string | null;
+  onSelect(streamKey: string): void;
+}) {
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+      {streams.map((s) => {
+        const selected = s.streamKey === selectedKey;
+        const dotColor =
+          s.status === "running"
+            ? colors.accent
+            : s.status === "paused"
+              ? colors.statusWarning
+              : colors.statusSuccess;
+        return (
+          <Pressable
+            key={s.streamKey}
+            accessibilityRole="tab"
+            onPress={() => onSelect(s.streamKey)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: selected ? colors.accent : colors.border,
+              backgroundColor: selected ? colors.surface2 : colors.surface1,
+              maxWidth: 210,
+            }}
+          >
+            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }} />
+            <Text
+              numberOfLines={1}
+              style={{
+                color: selected ? colors.foreground : colors.foregroundMuted,
+                fontSize: 12,
+                fontWeight: selected ? "600" : "400",
+                flexShrink: 1,
+              }}
+            >
+              {s.title}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              {s.doneCount}/{s.activeCount}
+            </Text>
+          </Pressable>
+        );
+      })}
     </ScrollView>
   );
 }
@@ -155,6 +241,7 @@ function DashboardBody({
   relativeNowMs,
   isPaused,
   staleMinutes,
+  streamKey,
   workspaceDirectory,
   hostId,
   workspaceId,
@@ -167,6 +254,7 @@ function DashboardBody({
   relativeNowMs: number;
   isPaused: boolean;
   staleMinutes: number;
+  streamKey?: string;
   workspaceDirectory: string;
   hostId: string;
   workspaceId: string;
@@ -349,6 +437,7 @@ function DashboardBody({
               colors={colors}
               m={m}
               question={q}
+              streamKey={streamKey}
               workspaceDirectory={workspaceDirectory}
               hostId={hostId}
               workspaceId={workspaceId}
@@ -734,6 +823,7 @@ function QuestionCard({
   colors,
   m,
   question,
+  streamKey,
   workspaceDirectory,
   hostId,
   workspaceId,
@@ -741,6 +831,7 @@ function QuestionCard({
   colors: Colors;
   m: Messages;
   question: Question;
+  streamKey?: string;
   workspaceDirectory: string;
   hostId: string;
   workspaceId: string;
@@ -754,6 +845,7 @@ function QuestionCard({
       answerRpc({
         workspaceId,
         workspaceDirectory,
+        streamKey,
         questionId: question.id,
         choice: payload.choice,
         words: payload.words,
