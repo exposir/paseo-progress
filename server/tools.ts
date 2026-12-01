@@ -13,6 +13,7 @@ import {
   ticketStatusSchema,
   type QuestionMode,
 } from "../shared/model";
+import { AGENT_ID_META_KEY } from "../shared/selection";
 import {
   runActivityAdd,
   runCommandArgs,
@@ -182,15 +183,40 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
   ];
 }
 
+const stampedAgents = new Set<string>();
+
+export function stampAgentId(
+  paseo: { agents: { ref(id: string): { setMetadata(patch: Record<string, string>): Promise<void> } } },
+  agentId: string,
+  currentMeta?: Readonly<Record<string, unknown>>,
+): void {
+  if (!agentId || stampedAgents.has(agentId)) return;
+  if (currentMeta?.[AGENT_ID_META_KEY] === agentId) {
+    stampedAgents.add(agentId);
+    return;
+  }
+  stampedAgents.add(agentId);
+  void paseo.agents
+    .ref(agentId)
+    .setMetadata({ [AGENT_ID_META_KEY]: agentId })
+    .catch(() => {
+      stampedAgents.delete(agentId);
+    });
+}
+
 export function attachProgressTools(server: PluginServerContext, config: RuntimeConfigReader): void {
   const tools = buildProgressTools(config);
-  server.addHook("agent.open.before", async ({ request }) => ({
-    ...request,
-    tools: [...request.tools, ...tools],
-    env: {
-      ...request.env,
-      PASEO_AGENT_ID: request.agentId,
-      ...(request.workspaceId ? { PASEO_WORKSPACE_ID: request.workspaceId } : {}),
-    },
-  }));
+  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    // Fire-and-forget per Paseo plugin contract: never await writes on an opening agent.
+    stampAgentId(paseo, request.agentId, request.metadata);
+    return {
+      ...request,
+      tools: [...request.tools, ...tools],
+      env: {
+        ...request.env,
+        PASEO_AGENT_ID: request.agentId,
+        ...(request.workspaceId ? { PASEO_WORKSPACE_ID: request.workspaceId } : {}),
+      },
+    };
+  });
 }

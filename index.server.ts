@@ -1,9 +1,10 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { answerQuestionRpc, getAttentionRpc, getDashboardRpc, progressSettings } from "./shared/contracts";
 import { reduceEvents, type PauseReason, type QuestionMode } from "./shared/model";
+import { resolveSelectedStream } from "./shared/selection";
 import { runPause, runQuestionAnswer, runResume } from "./server/engine";
 import { canonicalDirectory, listWorkspaceStreams, loadState, progressFilePath } from "./server/store";
-import { attachProgressTools } from "./server/tools";
+import { attachProgressTools, stampAgentId } from "./server/tools";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(progressSettings);
@@ -26,18 +27,46 @@ export default function contribute(server: PluginServerContext) {
     getConfig: () => ({ questionMode, staleMinutes }),
   };
 
-  server.handle(getDashboardRpc, async ({ workspaceId, workspaceDirectory, streamKey }) => {
+  const sweptWorkspaces = new Set<string>();
+
+  server.handle(getDashboardRpc, async ({ workspaceId, workspaceDirectory, streamKey, focusedAgentId }, { paseo }) => {
     const nowMs = Date.now();
+    if (!sweptWorkspaces.has(workspaceId)) {
+      sweptWorkspaces.add(workspaceId);
+      void paseo.agents
+        .list({ filter: { includeArchived: false } })
+        .then((res) => {
+          const list = Array.isArray(res) ? res : (res as { agents?: unknown[]; items?: unknown[] }).agents ?? [];
+          for (const raw of list) {
+            const wrapped = raw as { agent?: { id?: string; workspaceId?: string | null; metadata?: Record<string, unknown> } };
+            const agt = wrapped.agent ?? (raw as { id?: string; workspaceId?: string | null; metadata?: Record<string, unknown> });
+            if (agt?.id && agt.workspaceId === workspaceId) {
+              stampAgentId(paseo, agt.id, agt.metadata);
+            }
+          }
+        })
+        .catch(() => {
+          sweptWorkspaces.delete(workspaceId);
+        });
+    }
+
     const root = await canonicalDirectory(workspaceDirectory);
     const streams = await listWorkspaceStreams(workspaceDirectory, workspaceId, { nowMs, staleMinutes });
-    if (streams.length === 0) {
-      const fallback = await progressFilePath(workspaceDirectory, workspaceId);
+    const summaries = streams.map((s) => s.summary);
+    const selection = resolveSelectedStream({
+      streams: summaries,
+      focusedAgentId: focusedAgentId ?? null,
+      manualStreamKey: streamKey ?? null,
+    });
+
+    if (selection.kind !== "stream") {
+      const fallback = await progressFilePath(workspaceDirectory, workspaceId, focusedAgentId);
       return {
         configured: false,
         root,
         file: fallback.file,
         selectedStreamKey: null,
-        streams: [],
+        streams: summaries,
         serverNowMs: nowMs,
         staleMinutes,
         questionMode,
@@ -45,13 +74,13 @@ export default function contribute(server: PluginServerContext) {
       };
     }
 
-    const selected = (streamKey ? streams.find((s) => s.summary.streamKey === streamKey) : undefined) ?? streams[0];
+    const selected = streams.find((s) => s.summary.streamKey === selection.streamKey) ?? streams[0];
     return {
       configured: true,
       root,
       file: selected.file,
       selectedStreamKey: selected.summary.streamKey,
-      streams: streams.map((s) => s.summary),
+      streams: summaries,
       serverNowMs: nowMs,
       staleMinutes,
       questionMode,
@@ -115,8 +144,9 @@ export default function contribute(server: PluginServerContext) {
   const isForegroundAgent = (agent: { background: boolean; parentAgentId: string | null }) =>
     !agent.background && !agent.parentAgentId;
 
-  server.addHook("agent.turn.before", async ({ agent }) => {
+  server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
     if (!isForegroundAgent(agent)) return;
+    stampAgentId(paseo, agent.id, agent.metadata);
     await runResume({
       cwd: agent.cwd,
       workspaceId: agent.workspaceId ?? undefined,

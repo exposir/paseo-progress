@@ -1,4 +1,4 @@
-import { type PluginWorkspacePanelProps, useAgent, useRpc, useWorkspace } from "@getpaseo/plugin/client";
+import { type PluginWorkspacePanelProps, useAgent, useComposers, useRpc, useWorkspace } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useEffect, useMemo, useState } from "react";
@@ -6,6 +6,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { answerQuestionRpc, getDashboardRpc, type WorkspaceStreamSummary } from "../shared/contracts";
 import { formatClock, formatDuration, formatRelativeTime } from "../shared/format";
 import { runElapsedMs, ticketElapsedMs, type Blocker, type Dashboard, type Question, type Ticket } from "../shared/model";
+import { extractFocusedAgentId } from "../shared/selection";
 import { useMessages, type Messages } from "./i18n";
 
 type Colors = PluginWorkspacePanelProps["theme"]["colors"];
@@ -46,17 +47,43 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
   const colors = theme.colors;
   const directory = useWorkspace(workspaceId, (ws) => ws.directory);
   const workspaceRunning = useWorkspace(workspaceId, (ws) => ws.status === "running") ?? false;
+  const focusedComposers = useComposers({ focused: true });
+  const rawFocusedAgentId = extractFocusedAgentId(focusedComposers);
+  const focusedAgentWorkspace = useAgent(rawFocusedAgentId ?? "__none__", (a) => a.workspaceId);
+  const inWorkspaceFocusedAgentId =
+    rawFocusedAgentId && focusedAgentWorkspace === workspaceId ? rawFocusedAgentId : null;
+
+  const [lastFocusedAgentId, setLastFocusedAgentId] = useState<string | null>(null);
   const [selectedStreamKey, setSelectedStreamKey] = useState<string | undefined>(undefined);
   const fetchDashboard = useRpc(getDashboardRpc);
 
+  useEffect(() => {
+    if (!inWorkspaceFocusedAgentId) return;
+    setLastFocusedAgentId((prev) => {
+      if (prev !== inWorkspaceFocusedAgentId) {
+        setSelectedStreamKey(undefined);
+      }
+      return inWorkspaceFocusedAgentId;
+    });
+  }, [inWorkspaceFocusedAgentId]);
+
   const query = useQuery({
-    queryKey: ["progress-v2", "dashboard", host.id, workspaceId, directory, selectedStreamKey ?? "auto"],
+    queryKey: [
+      "progress-v2",
+      "dashboard",
+      host.id,
+      workspaceId,
+      directory,
+      selectedStreamKey ?? "auto",
+      lastFocusedAgentId ?? "none",
+    ],
     enabled: Boolean(directory),
     queryFn: () =>
       fetchDashboard({
         workspaceId,
         workspaceDirectory: directory!,
         ...(selectedStreamKey ? { streamKey: selectedStreamKey } : {}),
+        ...(lastFocusedAgentId ? { focusedAgentId: lastFocusedAgentId } : {}),
       }),
     refetchOnMount: "always",
     refetchInterval: (q) => {
@@ -117,7 +144,7 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
         <EmptyView colors={colors} m={m} openSettings={openSettings} />
       ) : null}
 
-      {data && data.streams.length > 1 ? (
+      {data && (data.streams.length > 1 || (!data.configured && data.streams.length > 0)) ? (
         <StreamSwitcher
           colors={colors}
           streams={data.streams}

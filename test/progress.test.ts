@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { formatDuration } from "../shared/format.ts";
 import { reduceEvents, runElapsedMs, ticketElapsedMs, type ProgressEvent } from "../shared/model.ts";
+import { AGENT_ID_META_KEY, extractFocusedAgentId, resolveSelectedStream } from "../shared/selection.ts";
 import {
   runCommandArgs,
   runFinish,
@@ -416,4 +417,65 @@ test("CLI isolates multiple agents inside the same workspace via PASEO_WORKSPACE
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("focus-following selection switches to focused agent tab and respects manual override", () => {
+  const streams = [
+    {
+      streamKey: "ws-w1__agt-a1",
+      agentId: "a1",
+      title: "Agent A task",
+      status: "running" as const,
+      doneCount: 1,
+      activeCount: 2,
+      elapsedMs: 12_000,
+      openQuestions: 0,
+      blockers: 0,
+      updatedAt: "2026-12-01T11:00:00.000Z",
+    },
+    {
+      streamKey: "ws-w1__agt-a2",
+      agentId: "a2",
+      title: "Agent B task",
+      status: "paused" as const,
+      doneCount: 0,
+      activeCount: 3,
+      elapsedMs: 30_000,
+      openQuestions: 0,
+      blockers: 0,
+      updatedAt: "2026-12-01T10:55:00.000Z",
+    },
+  ];
+
+  // Extract focused agentId from composer metadata
+  assert.equal(
+    extractFocusedAgentId([{ context: "agent", agent: { metadata: { [AGENT_ID_META_KEY]: "a2" } } }]),
+    "a2",
+  );
+  assert.equal(extractFocusedAgentId([{ context: "draft", agent: { metadata: { [AGENT_ID_META_KEY]: "a2" } } }]), null);
+  assert.equal(extractFocusedAgentId([]), null);
+
+  // Switching focus to Agent B automatically selects Agent B's stream
+  assert.deepEqual(
+    resolveSelectedStream({ streams, focusedAgentId: "a2", manualStreamKey: null }),
+    { kind: "stream", streamKey: "ws-w1__agt-a2" },
+  );
+
+  // Switching focus to Agent C (no run yet) shows empty for Agent C rather than leaking Agent A
+  assert.deepEqual(
+    resolveSelectedStream({ streams, focusedAgentId: "a3", manualStreamKey: null }),
+    { kind: "empty_for_agent", agentId: "a3" },
+  );
+
+  // Manual switcher click overrides focus until focus changes
+  assert.deepEqual(
+    resolveSelectedStream({ streams, focusedAgentId: "a3", manualStreamKey: "ws-w1__agt-a1" }),
+    { kind: "stream", streamKey: "ws-w1__agt-a1" },
+  );
+
+  // When no agent focus is recorded, defaults to highest-priority stream
+  assert.deepEqual(
+    resolveSelectedStream({ streams, focusedAgentId: null, manualStreamKey: null }),
+    { kind: "stream", streamKey: "ws-w1__agt-a1" },
+  );
 });
