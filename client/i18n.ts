@@ -15,6 +15,8 @@ export interface Messages {
   finished: string;
   completedOf: (done: number, total: number, label: string) => string;
   percentDone: (pct: number) => string;
+  workingCount: (count: number) => string;
+  pausedCount: (count: number) => string;
   elapsedLabel: (dur: string) => string;
   totalDurationLabel: (dur: string) => string;
   stepElapsed: (dur: string) => string;
@@ -69,6 +71,8 @@ const ZH: Messages = {
   finished: "已完成",
   completedOf: (done, total, label) => `${label} 已完成 ${done}/${total}`,
   percentDone: (pct) => `${pct}% 已完成`,
+  workingCount: (count) => `${count} 项进行中`,
+  pausedCount: (count) => `${count} 项已暂停`,
   elapsedLabel: (dur) => `已用 ${dur}`,
   totalDurationLabel: (dur) => `总耗时 ${dur}`,
   stepElapsed: (dur) => `已用 ${dur}`,
@@ -123,6 +127,8 @@ const EN: Messages = {
   finished: "Finished",
   completedOf: (done, total, label) => `${done}/${total} ${label}s done`,
   percentDone: (pct) => `${pct}% done`,
+  workingCount: (count) => `${count} running`,
+  pausedCount: (count) => `${count} paused`,
   elapsedLabel: (dur) => `Elapsed ${dur}`,
   totalDurationLabel: (dur) => `Took ${dur}`,
   stepElapsed: (dur) => `${dur}`,

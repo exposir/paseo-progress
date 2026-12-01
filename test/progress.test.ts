@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { formatDuration } from "../shared/format.ts";
 import { reduceEvents, runElapsedMs, ticketElapsedMs, type ProgressEvent } from "../shared/model.ts";
+import { buildProgressSegments, countWorkingSteps, localizeItemLabel } from "../shared/presentation.ts";
 import { AGENT_ID_META_KEY, extractFocusedAgentId, resolveSelectedStream } from "../shared/selection.ts";
 import {
   runCommandArgs,
@@ -540,4 +541,65 @@ test("CLI isolates Paseo terminal sessions via PASEO_TERMINAL_ID separately from
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("buildProgressSegments keeps indeterminate working steps unfilled so 0% done never renders as full green bars", () => {
+  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "0元订单调研" },
+    { type: "ticket.add", at: iso(1), id: "T01", title: "精读 PRD", status: "working" },
+    { type: "ticket.add", at: iso(2), id: "T02", title: "核实代码", status: "working" },
+    { type: "ticket.add", at: iso(2), id: "T03", title: "输出评估", status: "not_started" },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 43_000, 20);
+  assert.equal(dashboard.progress.percent, 0);
+  assert.equal(dashboard.progress.doneCount, 0);
+  assert.equal(countWorkingSteps(dashboard.tickets), 2);
+
+  const segments = buildProgressSegments(dashboard.tickets, false);
+  assert.deepEqual(segments, [
+    { id: "T01", index: 1, tone: "working", fillPercent: 0, indeterminate: true },
+    { id: "T02", index: 2, tone: "working", fillPercent: 0, indeterminate: true },
+    { id: "T03", index: 3, tone: "pending", fillPercent: 0, indeterminate: false },
+  ]);
+
+  const pausedSegments = buildProgressSegments(dashboard.tickets, true);
+  assert.equal(pausedSegments[0].tone, "paused");
+  assert.equal(pausedSegments[1].tone, "paused");
+});
+
+test("buildProgressSegments reflects explicit progress percent, blocked/done states, and filters skipped steps", () => {
+  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Build pipeline" },
+    { type: "ticket.add", at: iso(0), id: "T01", title: "Compile", status: "done" },
+    { type: "ticket.add", at: iso(0), id: "T02", title: "Legacy lint", status: "skipped" },
+    { type: "ticket.add", at: iso(0), id: "T03", title: "Upload", status: "working" },
+    { type: "ticket.update", at: iso(10), id: "T03", progress: 45 },
+    { type: "ticket.add", at: iso(10), id: "T04", title: "Deploy", status: "blocked" },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 20_000, 20);
+  const segments = buildProgressSegments(dashboard.tickets, false);
+  assert.deepEqual(segments, [
+    { id: "T01", index: 1, tone: "done", fillPercent: 100, indeterminate: false },
+    { id: "T03", index: 2, tone: "working", fillPercent: 45, indeterminate: false },
+    { id: "T04", index: 3, tone: "blocked", fillPercent: 100, indeterminate: false },
+  ]);
+  assert.equal(dashboard.progress.percent, Math.round((1.45 / 3) * 100));
+});
+
+test("localizeItemLabel translates default English labels in Chinese UI and keeps custom labels intact", () => {
+  assert.equal(localizeItemLabel("Step", "zh-CN"), "步骤");
+  assert.equal(localizeItemLabel("step", "zh-CN"), "步骤");
+  assert.equal(localizeItemLabel("Ticket", "zh-CN"), "事项");
+  assert.equal(localizeItemLabel("Task", "zh-CN"), "任务");
+  assert.equal(localizeItemLabel("阶段", "zh-CN"), "阶段");
+  assert.equal(localizeItemLabel("Module", "zh-CN"), "Module");
+  assert.equal(localizeItemLabel("  ", "zh-CN"), "步骤");
+  assert.equal(localizeItemLabel("Step", "en"), "Step");
+  assert.equal(localizeItemLabel("  ", "en"), "Step");
 });

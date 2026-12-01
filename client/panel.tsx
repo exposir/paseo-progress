@@ -6,6 +6,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { answerQuestionRpc, getDashboardRpc, type WorkspaceStreamSummary } from "../shared/contracts";
 import { formatClock, formatDuration, formatRelativeTime } from "../shared/format";
 import { runElapsedMs, ticketElapsedMs, type Blocker, type Dashboard, type Question, type Ticket } from "../shared/model";
+import { buildProgressSegments, countWorkingSteps, localizeItemLabel } from "../shared/presentation";
 import { extractFocusedAgentId } from "../shared/selection";
 import { useMessages, type Messages } from "./i18n";
 
@@ -296,12 +297,14 @@ function DashboardBody({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const run = dashboard.run!;
   const isFinished = Boolean(run.finishedAt);
+  const displayItemLabel = localizeItemLabel(run.itemLabel, m.locale);
+  const workingSteps = useMemo(() => countWorkingSteps(dashboard.tickets), [dashboard.tickets]);
   const totalElapsedMs = runElapsedMs(run, nowMs);
   const totalDurationText = formatDuration(totalElapsedMs, m.locale, true);
 
   const visibleTabs = useMemo(() => {
     const list: Array<{ id: TabId; label: string }> = [
-      { id: "steps", label: m.tabSteps(run.itemLabel, dashboard.tickets.length) },
+      { id: "steps", label: m.tabSteps(displayItemLabel, dashboard.tickets.length) },
     ];
     if (dashboard.deliverables.length > 0) {
       list.push({ id: "deliverables", label: m.tabDeliverables(dashboard.deliverables.length) });
@@ -313,7 +316,7 @@ function DashboardBody({
       list.push({ id: "history", label: m.tabHistory(dashboard.previousRuns.length) });
     }
     return list;
-  }, [dashboard.activities.length, dashboard.deliverables.length, dashboard.previousRuns.length, dashboard.tickets.length, m, run.itemLabel]);
+  }, [dashboard.activities.length, dashboard.deliverables.length, dashboard.previousRuns.length, dashboard.tickets.length, displayItemLabel, m]);
 
   useEffect(() => {
     if (!visibleTabs.some((t) => t.id === activeTab)) {
@@ -369,7 +372,7 @@ function DashboardBody({
             </Text>
           </View>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            {m.completedOf(dashboard.progress.doneCount, dashboard.progress.activeCount, run.itemLabel)}
+            {m.completedOf(dashboard.progress.doneCount, dashboard.progress.activeCount, displayItemLabel)}
           </Text>
           {dashboard.updatedAt ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -384,10 +387,23 @@ function DashboardBody({
 
       {/* Progress Bar + REAL Elapsed Time */}
       <View style={{ gap: 8 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            {m.percentDone(dashboard.progress.percent)}
-          </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1 }}>
+            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+              {m.percentDone(dashboard.progress.percent)}
+            </Text>
+            {!isFinished && workingSteps > 0 ? (
+              <Text
+                style={{
+                  color: isPaused ? colors.statusWarning : colors.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: "500",
+                }}
+              >
+                · {isPaused ? m.pausedCount(workingSteps) : m.workingCount(workingSteps)}
+              </Text>
+            ) : null}
+          </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Icon
               name={isPaused ? "Pause" : "Clock"}
@@ -535,21 +551,28 @@ function DashboardBody({
             }}
           >
             <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
-            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{run.itemLabel}</Text>
+            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{displayItemLabel}</Text>
           </View>
-          {dashboard.tickets.map((ticket, index) => (
-            <StepRow
-              key={ticket.id}
-              colors={colors}
-              m={m}
-              ticket={ticket}
-              nowMs={nowMs}
-              isPaused={isPaused}
-              expanded={expandedId === ticket.id}
-              isLast={index === dashboard.tickets.length - 1}
-              onToggle={() => setExpandedId((cur) => (cur === ticket.id ? null : ticket.id))}
-            />
-          ))}
+          {(() => {
+            let activeSeq = 0;
+            return dashboard.tickets.map((ticket, index) => {
+              const stepNumber = ticket.status === "skipped" ? null : ++activeSeq;
+              return (
+                <StepRow
+                  key={ticket.id}
+                  colors={colors}
+                  m={m}
+                  ticket={ticket}
+                  stepNumber={stepNumber}
+                  nowMs={nowMs}
+                  isPaused={isPaused}
+                  expanded={expandedId === ticket.id}
+                  isLast={index === dashboard.tickets.length - 1}
+                  onToggle={() => setExpandedId((cur) => (cur === ticket.id ? null : ticket.id))}
+                />
+              );
+            });
+          })()}
         </View>
       ) : null}
 
@@ -632,7 +655,7 @@ function DashboardBody({
                   </Text>
                 </View>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                  {m.completedOf(prev.doneCount, prev.totalCount, prev.itemLabel)}
+                  {m.completedOf(prev.doneCount, prev.totalCount, localizeItemLabel(prev.itemLabel, m.locale))}
                   {prev.outcome ? ` · ${prev.outcome}` : ""}
                 </Text>
               </View>
@@ -653,24 +676,48 @@ function SegmentedProgressBar({
   tickets: Ticket[];
   isPaused: boolean;
 }) {
-  const active = tickets.filter((t) => t.status !== "skipped");
-  if (active.length === 0) {
-    return <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.surface2 }} />;
+  const segments = buildProgressSegments(tickets, isPaused);
+  if (segments.length === 0) {
+    return <View style={{ height: 8, borderRadius: 4, backgroundColor: colors.surface2 }} />;
   }
   return (
-    <View style={{ flexDirection: "row", gap: 4, height: 6 }}>
-      {active.map((t) => {
-        const bg =
-          t.status === "done"
-            ? colors.statusSuccess
-            : t.status === "blocked"
-              ? colors.statusDanger
-              : t.status === "working"
-                ? isPaused
-                  ? colors.statusWarning
-                  : colors.accent
-                : colors.surface2;
-        return <View key={t.id} style={{ flex: 1, borderRadius: 3, backgroundColor: bg }} />;
+    <View style={{ flexDirection: "row", gap: 4, height: 8 }}>
+      {segments.map((seg) => {
+        if (seg.tone === "done") {
+          return <View key={seg.id} style={{ flex: 1, borderRadius: 4, backgroundColor: colors.statusSuccess }} />;
+        }
+        if (seg.tone === "blocked") {
+          return <View key={seg.id} style={{ flex: 1, borderRadius: 4, backgroundColor: colors.statusDanger }} />;
+        }
+        if (seg.tone === "working" || seg.tone === "paused") {
+          const activeColor = seg.tone === "paused" ? colors.statusWarning : colors.accent;
+          const fillWidth: `${number}%` = seg.indeterminate ? "28%" : `${seg.fillPercent}%`;
+          return (
+            <View
+              key={seg.id}
+              style={{
+                flex: 1,
+                borderRadius: 4,
+                backgroundColor: colors.surface2,
+                borderWidth: 1,
+                borderColor: activeColor,
+                overflow: "hidden",
+              }}
+            >
+              {seg.indeterminate || seg.fillPercent > 0 ? (
+                <View
+                  style={{
+                    width: fillWidth,
+                    height: "100%",
+                    backgroundColor: activeColor,
+                    opacity: seg.indeterminate ? 0.45 : 0.85,
+                  }}
+                />
+              ) : null}
+            </View>
+          );
+        }
+        return <View key={seg.id} style={{ flex: 1, borderRadius: 4, backgroundColor: colors.surface2 }} />;
       })}
     </View>
   );
@@ -723,6 +770,7 @@ function StepRow({
   colors,
   m,
   ticket,
+  stepNumber,
   nowMs,
   isPaused,
   expanded,
@@ -732,6 +780,7 @@ function StepRow({
   colors: Colors;
   m: Messages;
   ticket: Ticket;
+  stepNumber: number | null;
   nowMs: number;
   isPaused: boolean;
   expanded: boolean;
@@ -785,7 +834,25 @@ function StepRow({
         gap: 6,
       })}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 9 }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+        <Text
+          style={{
+            minWidth: 16,
+            textAlign: "right",
+            marginTop: 1,
+            fontSize: 12,
+            fontVariant: ["tabular-nums"],
+            fontWeight: ticket.status === "working" ? "600" : "500",
+            color:
+              ticket.status === "working"
+                ? isPaused
+                  ? colors.statusWarning
+                  : colors.accent
+                : colors.foregroundMuted,
+          }}
+        >
+          {stepNumber !== null ? String(stepNumber) : "–"}
+        </Text>
         <View style={{ marginTop: 2 }}>
           <Icon name={iconName} size={15} color={iconColor} />
         </View>
