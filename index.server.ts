@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { answerQuestionRpc, getAttentionRpc, getDashboardRpc, progressSettings } from "./shared/contracts";
-import type { QuestionMode } from "./shared/model";
-import { runQuestionAnswer } from "./server/engine";
+import type { PauseReason, QuestionMode } from "./shared/model";
+import { runPause, runQuestionAnswer, runResume } from "./server/engine";
 import { loadState } from "./server/store";
 import { attachProgressTools } from "./server/tools";
 
@@ -88,6 +88,64 @@ export default function contribute(server: PluginServerContext) {
   );
 
   attachProgressTools(server, configReader);
+
+  const isForegroundAgent = (agent: { background: boolean; parentAgentId: string | null }) =>
+    !agent.background && !agent.parentAgentId;
+
+  server.addHook("agent.turn.before", async ({ agent }) => {
+    if (!isForegroundAgent(agent)) return;
+    await runResume({
+      cwd: agent.cwd,
+      workspaceId: agent.workspaceId ?? undefined,
+      agentId: agent.id,
+      questionMode,
+      staleMinutes,
+    });
+  });
+
+  server.addHook("agent.turn.after", async ({ agent, outcome }) => {
+    if (!isForegroundAgent(agent)) return;
+    const reason: PauseReason =
+      outcome.kind === "canceled" ? "canceled" : outcome.kind === "failed" ? "failed" : "idle";
+    await runPause(
+      {
+        cwd: agent.cwd,
+        workspaceId: agent.workspaceId ?? undefined,
+        agentId: agent.id,
+        questionMode,
+        staleMinutes,
+      },
+      reason,
+    );
+  });
+
+  server.addHook("agent.close.after", async ({ agent }) => {
+    if (!isForegroundAgent(agent)) return;
+    await runPause(
+      {
+        cwd: agent.cwd,
+        workspaceId: agent.workspaceId ?? undefined,
+        agentId: agent.id,
+        questionMode,
+        staleMinutes,
+      },
+      "closed",
+    );
+  });
+
+  server.addHook("agent.archive.after", async ({ agent }) => {
+    if (!isForegroundAgent(agent)) return;
+    await runPause(
+      {
+        cwd: agent.cwd,
+        workspaceId: agent.workspaceId ?? undefined,
+        agentId: agent.id,
+        questionMode,
+        staleMinutes,
+      },
+      "closed",
+    );
+  });
 
   return () => {
     unsubscribeSettings();

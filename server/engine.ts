@@ -6,6 +6,7 @@ import {
   unfinishedItems,
   type DeliverableKind,
   type FileRef,
+  type PauseReason,
   type ProgressEvent,
   type QuestionMode,
   type QuestionOption,
@@ -119,10 +120,40 @@ export async function runStart(
     title,
     subtitle: input.subtitle?.trim() || undefined,
     itemLabel: input.itemLabel?.trim() || "Step",
+    agentId: ctx.agentId,
   };
   await appendEvent(file, event);
   const mode = ctx.questionMode ?? "work_around";
   return { ok: true, text: `Started run: ${title}\n${MODE_INSTRUCTIONS[mode]}` };
+}
+
+export async function runPause(ctx: ExecutionContext, reason: PauseReason = "idle"): Promise<boolean> {
+  const now = ctx.now?.() ?? new Date();
+  const { exists, file, state } = await loadCtx(ctx, now);
+  const run = state.dashboard.run;
+  if (!exists || !run || run.finishedAt || !run.activeSince) return false;
+  if (run.agentId && ctx.agentId && run.agentId !== ctx.agentId) return false;
+  await appendEvent(file, {
+    type: "run.pause",
+    at: now.toISOString(),
+    reason,
+    agentId: ctx.agentId,
+  });
+  return true;
+}
+
+export async function runResume(ctx: ExecutionContext): Promise<boolean> {
+  const now = ctx.now?.() ?? new Date();
+  const { exists, file, state } = await loadCtx(ctx, now);
+  const run = state.dashboard.run;
+  if (!exists || !run || run.finishedAt || run.activeSince) return false;
+  if (run.agentId && ctx.agentId && run.agentId !== ctx.agentId) return false;
+  await appendEvent(file, {
+    type: "run.resume",
+    at: now.toISOString(),
+    agentId: ctx.agentId,
+  });
+  return true;
 }
 
 export async function runFinish(ctx: ExecutionContext, input: { outcome: string }): Promise<ActionResult> {

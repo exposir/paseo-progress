@@ -33,6 +33,10 @@ export const ticketProgressSchema = z.object({
 });
 export type TicketProgress = z.infer<typeof ticketProgressSchema>;
 
+export const PAUSE_REASONS = ["idle", "canceled", "failed", "closed"] as const;
+export type PauseReason = (typeof PAUSE_REASONS)[number];
+export const pauseReasonSchema = z.enum(PAUSE_REASONS);
+
 export const progressEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("run.start"),
@@ -40,6 +44,18 @@ export const progressEventSchema = z.discriminatedUnion("type", [
     title: z.string().min(1),
     subtitle: z.string().optional(),
     itemLabel: z.string().optional(),
+    agentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("run.pause"),
+    at: z.string(),
+    reason: pauseReasonSchema.default("idle"),
+    agentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("run.resume"),
+    at: z.string(),
+    agentId: z.string().optional(),
   }),
   z.object({
     type: z.literal("run.finish"),
@@ -255,7 +271,12 @@ export const runStateSchema = z.object({
   title: z.string(),
   subtitle: z.string().optional(),
   itemLabel: z.string(),
+  agentId: z.string().optional(),
   startedAt: z.string(),
+  activeSince: z.string().optional(),
+  elapsedMs: z.number().nonnegative(),
+  pausedAt: z.string().optional(),
+  pausedReason: pauseReasonSchema.optional(),
   finishedAt: z.string().optional(),
   outcome: z.string().optional(),
 });
@@ -313,10 +334,16 @@ export function ticketElapsedMs(ticket: Pick<Ticket, "elapsedMs" | "workingSince
   return ticket.elapsedMs + delta;
 }
 
-/** Real total wall-clock duration of a run, live while active and frozen once finished. */
-export function runElapsedMs(run: Pick<RunState, "startedAt" | "finishedAt">, nowMs: number): number {
-  const endMs = run.finishedAt ? parseMs(run.finishedAt) : nowMs;
-  return Math.max(0, endMs - parseMs(run.startedAt));
+/** Real active duration of a run (pauses when agent is idle, freezes on finish). */
+export function runElapsedMs(run: Pick<RunState, "elapsedMs" | "activeSince">, nowMs: number): number {
+  if (!run.activeSince) return run.elapsedMs;
+  return run.elapsedMs + Math.max(0, nowMs - parseMs(run.activeSince));
+}
+
+function closeRunInterval(run: RunState, at: string): void {
+  if (!run.activeSince) return;
+  run.elapsedMs += Math.max(0, parseMs(at) - parseMs(run.activeSince));
+  run.activeSince = undefined;
 }
 
 function closeWorkingInterval(ticket: Ticket, at: string): void {
@@ -339,7 +366,7 @@ function summarizeRun(run: RunState, tickets: Ticket[], fallbackEndIso: string):
     outcome: run.outcome,
     doneCount: done.length,
     totalCount: active.length,
-    durationMs: Math.max(0, endMs - parseMs(run.startedAt)),
+    durationMs: runElapsedMs(run, endMs),
   };
 }
 
@@ -381,7 +408,10 @@ export function reduceEvents(
           title: ev.title,
           subtitle: ev.subtitle,
           itemLabel: ev.itemLabel?.trim() || "Step",
+          agentId: ev.agentId,
           startedAt: ev.at,
+          activeSince: ev.at,
+          elapsedMs: 0,
         };
         ticker = null;
         tickets = [];
@@ -396,8 +426,33 @@ export function reduceEvents(
         blockerSeq = 0;
         break;
       }
+      case "run.pause": {
+        if (!run || run.finishedAt) break;
+        closeRunInterval(run, ev.at);
+        run.pausedAt = ev.at;
+        run.pausedReason = ev.reason;
+        for (const t of tickets) {
+          closeWorkingInterval(t, ev.at);
+        }
+        break;
+      }
+      case "run.resume": {
+        if (!run || run.finishedAt) break;
+        if (!run.activeSince) run.activeSince = ev.at;
+        run.pausedAt = undefined;
+        run.pausedReason = undefined;
+        for (const t of tickets) {
+          if (t.status === "working" && !t.workingSince) {
+            t.workingSince = ev.at;
+          }
+        }
+        break;
+      }
       case "run.finish": {
         if (!run) break;
+        closeRunInterval(run, ev.at);
+        run.pausedAt = undefined;
+        run.pausedReason = undefined;
         run.finishedAt = ev.at;
         run.outcome = ev.outcome;
         ticker = null;
@@ -408,6 +463,11 @@ export function reduceEvents(
         break;
       }
       case "ticket.add": {
+        if (run && !run.finishedAt && ev.status === "working" && !run.activeSince) {
+          run.activeSince = ev.at;
+          run.pausedAt = undefined;
+          run.pausedReason = undefined;
+        }
         ticketSeq = trackSeq(ev.id, "T", ticketSeq);
         const isWorking = ev.status === "working";
         const isDone = ev.status === "done" || ev.status === "skipped";
@@ -434,6 +494,11 @@ export function reduceEvents(
       case "ticket.update": {
         const ticket = tickets.find((t) => t.id.toLowerCase() === ev.id.toLowerCase());
         if (!ticket) break;
+        if (run && !run.finishedAt && !run.activeSince && (ev.status === "working" || ev.progress !== undefined)) {
+          run.activeSince = ev.at;
+          run.pausedAt = undefined;
+          run.pausedReason = undefined;
+        }
         const prevStatus = ticket.status;
         if (ev.status !== undefined && ev.status !== prevStatus) {
           if (prevStatus === "working") {
@@ -591,7 +656,7 @@ export function reduceEvents(
           reason: t.note ?? "Blocked",
           since: t.updatedAt,
         });
-      } else if (t.status === "working" && staleThresholdMs > 0) {
+      } else if (t.status === "working" && t.workingSince && staleThresholdMs > 0) {
         const silentMs = Math.max(0, nowMs - parseMs(t.updatedAt));
         if (silentMs >= staleThresholdMs) {
           blockers.push({

@@ -45,6 +45,7 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
   const m = useMessages();
   const colors = theme.colors;
   const directory = useWorkspace(workspaceId, (ws) => ws.directory);
+  const workspaceRunning = useWorkspace(workspaceId, (ws) => ws.status === "running") ?? false;
   const fetchDashboard = useRpc(getDashboardRpc);
 
   const query = useQuery({
@@ -52,12 +53,20 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
     enabled: Boolean(directory),
     queryFn: () => fetchDashboard({ workspaceId, workspaceDirectory: directory! }),
     refetchOnMount: "always",
-    refetchInterval: (q) => (q.state.data?.dashboard.run && !q.state.data.dashboard.run.finishedAt ? 2000 : 4000),
+    refetchInterval: (q) => {
+      const r = q.state.data?.dashboard.run;
+      return r && !r.finishedAt && r.activeSince && workspaceRunning ? 2000 : 4000;
+    },
   });
 
   const data = query.data;
-  const isRunning = Boolean(data?.dashboard.run && !data.dashboard.run.finishedAt);
-  const nowMs = useLiveNow(isRunning, data?.serverNowMs);
+  const run = data?.dashboard.run ?? null;
+  const isFinished = Boolean(run?.finishedAt);
+  const isActivelyTicking = Boolean(run && !isFinished && run.activeSince && workspaceRunning);
+  const liveNowMs = useLiveNow(isActivelyTicking, data?.serverNowMs);
+  // If workspace is idle on an unpaused legacy run, freeze display at last recorded event time.
+  const frozenFallbackMs = data?.dashboard.updatedAt ? Date.parse(data.dashboard.updatedAt) : liveNowMs;
+  const displayNowMs = isActivelyTicking || isFinished || !run?.activeSince ? liveNowMs : frozenFallbackMs;
   const pad = layout.compact ? 12 : 16;
 
   return (
@@ -98,7 +107,9 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
           colors={colors}
           m={m}
           dashboard={data.dashboard}
-          nowMs={nowMs}
+          nowMs={displayNowMs}
+          relativeNowMs={liveNowMs}
+          isPaused={Boolean(!isFinished && (!run?.activeSince || !workspaceRunning))}
           staleMinutes={data.staleMinutes}
           workspaceDirectory={data.root}
           hostId={host.id}
@@ -141,6 +152,8 @@ function DashboardBody({
   m,
   dashboard,
   nowMs,
+  relativeNowMs,
+  isPaused,
   staleMinutes,
   workspaceDirectory,
   hostId,
@@ -151,6 +164,8 @@ function DashboardBody({
   m: Messages;
   dashboard: Dashboard;
   nowMs: number;
+  relativeNowMs: number;
+  isPaused: boolean;
   staleMinutes: number;
   workspaceDirectory: string;
   hostId: string;
@@ -216,11 +231,21 @@ function DashboardBody({
               borderRadius: 999,
               backgroundColor: isFinished ? colors.surface2 : colors.surface1,
               borderWidth: 1,
-              borderColor: isFinished ? colors.statusSuccess : colors.accent,
+              borderColor: isFinished
+                ? colors.statusSuccess
+                : isPaused
+                  ? colors.statusWarning
+                  : colors.accent,
             }}
           >
-            <Text style={{ color: isFinished ? colors.statusSuccess : colors.accent, fontSize: 11, fontWeight: "600" }}>
-              {isFinished ? m.finished : m.running}
+            <Text
+              style={{
+                color: isFinished ? colors.statusSuccess : isPaused ? colors.statusWarning : colors.accent,
+                fontSize: 11,
+                fontWeight: "600",
+              }}
+            >
+              {isFinished ? m.finished : isPaused ? m.paused : m.running}
             </Text>
           </View>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
@@ -230,7 +255,7 @@ function DashboardBody({
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Icon name="Clock" size={12} color={colors.foregroundMuted} />
               <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                {m.lastUpdated(formatRelativeTime(dashboard.updatedAt, nowMs, m.locale))}
+                {m.lastUpdated(formatRelativeTime(dashboard.updatedAt, relativeNowMs, m.locale))}
               </Text>
             </View>
           ) : null}
@@ -244,13 +269,23 @@ function DashboardBody({
             {m.percentDone(dashboard.progress.percent)}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <Icon name="Clock" size={13} color={isFinished ? colors.statusSuccess : colors.accent} />
-            <Text style={{ color: isFinished ? colors.foreground : colors.accent, fontSize: 13, fontWeight: "600" }}>
+            <Icon
+              name={isPaused ? "Pause" : "Clock"}
+              size={13}
+              color={isFinished ? colors.statusSuccess : isPaused ? colors.statusWarning : colors.accent}
+            />
+            <Text
+              style={{
+                color: isFinished ? colors.foreground : isPaused ? colors.statusWarning : colors.accent,
+                fontSize: 13,
+                fontWeight: "600",
+              }}
+            >
               {isFinished ? m.totalDurationLabel(totalDurationText) : m.elapsedLabel(totalDurationText)}
             </Text>
           </View>
         </View>
-        <SegmentedProgressBar colors={colors} tickets={dashboard.tickets} />
+        <SegmentedProgressBar colors={colors} tickets={dashboard.tickets} isPaused={isPaused} />
       </View>
 
       {/* Finished Outcome Banner */}
@@ -388,6 +423,7 @@ function DashboardBody({
               m={m}
               ticket={ticket}
               nowMs={nowMs}
+              isPaused={isPaused}
               expanded={expandedId === ticket.id}
               isLast={index === dashboard.tickets.length - 1}
               onToggle={() => setExpandedId((cur) => (cur === ticket.id ? null : ticket.id))}
@@ -487,7 +523,15 @@ function DashboardBody({
   );
 }
 
-function SegmentedProgressBar({ colors, tickets }: { colors: Colors; tickets: Ticket[] }) {
+function SegmentedProgressBar({
+  colors,
+  tickets,
+  isPaused,
+}: {
+  colors: Colors;
+  tickets: Ticket[];
+  isPaused: boolean;
+}) {
   const active = tickets.filter((t) => t.status !== "skipped");
   if (active.length === 0) {
     return <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.surface2 }} />;
@@ -501,7 +545,9 @@ function SegmentedProgressBar({ colors, tickets }: { colors: Colors; tickets: Ti
             : t.status === "blocked"
               ? colors.statusDanger
               : t.status === "working"
-                ? colors.accent
+                ? isPaused
+                  ? colors.statusWarning
+                  : colors.accent
                 : colors.surface2;
         return <View key={t.id} style={{ flex: 1, borderRadius: 3, backgroundColor: bg }} />;
       })}
@@ -557,6 +603,7 @@ function StepRow({
   m,
   ticket,
   nowMs,
+  isPaused,
   expanded,
   isLast,
   onToggle,
@@ -565,6 +612,7 @@ function StepRow({
   m: Messages;
   ticket: Ticket;
   nowMs: number;
+  isPaused: boolean;
   expanded: boolean;
   isLast: boolean;
   onToggle(): void;
@@ -583,7 +631,9 @@ function StepRow({
     ticket.status === "done"
       ? "CheckCircle2"
       : ticket.status === "working"
-        ? "Play"
+        ? isPaused
+          ? "Pause"
+          : "Play"
         : ticket.status === "blocked"
           ? "OctagonAlert"
           : ticket.status === "skipped"
@@ -594,7 +644,9 @@ function StepRow({
     ticket.status === "done"
       ? colors.statusSuccess
       : ticket.status === "working"
-        ? colors.accent
+        ? isPaused
+          ? colors.statusWarning
+          : colors.accent
         : ticket.status === "blocked"
           ? colors.statusDanger
           : colors.foregroundMuted;

@@ -6,7 +6,18 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { formatDuration } from "../shared/format.ts";
 import { reduceEvents, runElapsedMs, ticketElapsedMs, type ProgressEvent } from "../shared/model.ts";
-import { runCommandArgs, runFinish, runQuestionAnswer, runQuestionAsk, runShow, runStart, runTicketAdd, runTicketUpdate } from "../server/engine.ts";
+import {
+  runCommandArgs,
+  runFinish,
+  runPause,
+  runQuestionAnswer,
+  runQuestionAsk,
+  runResume,
+  runShow,
+  runStart,
+  runTicketAdd,
+  runTicketUpdate,
+} from "../server/engine.ts";
 import { loadState, workspaceKey } from "../server/store.ts";
 
 test("real elapsed time accumulates across pause/resume and freezes on done", () => {
@@ -241,6 +252,81 @@ test("CLI respects PASEO_WORKSPACE_ID env to isolate workspaces sharing one dire
     assert.match(alphaShow, /Alpha Task/);
     assert.doesNotMatch(alphaShow, /Beta Task/);
   } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("run.pause freezes run and step timers while idle and run.resume excludes idle time", () => {
+  const t0 = Date.parse("2026-12-01T10:49:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "CR review update", itemLabel: "Step", agentId: "agt_1" },
+    { type: "ticket.add", at: iso(5), id: "T01", title: "Step 01: Query CRs", status: "working", agentId: "agt_1" },
+    // Agent interrupted / turn ended at +40s -> run worked 40s, T01 worked 35s
+    { type: "run.pause", at: iso(40), reason: "canceled", agentId: "agt_1" },
+  ];
+
+  // 30 minutes later while idle: timers MUST stay frozen and NO stale blocker fires
+  const paused = reduceEvents(events, t0 + 1800_000, 20);
+  assert.equal(runElapsedMs(paused.dashboard.run!, t0 + 1800_000), 40_000);
+  assert.equal(ticketElapsedMs(paused.dashboard.tickets[0], t0 + 1800_000), 35_000);
+  assert.equal(paused.dashboard.run?.pausedReason, "canceled");
+  assert.equal(paused.dashboard.blockers.length, 0);
+
+  // User tells agent to continue at +1800s, agent works 25s more and finishes at +1825s
+  const resumed = reduceEvents(
+    [
+      ...events,
+      { type: "run.resume", at: iso(1800), agentId: "agt_1" },
+      { type: "ticket.update", at: iso(1825), id: "T01", status: "done", agentId: "agt_1" },
+      { type: "run.finish", at: iso(1825), outcome: "Done" },
+    ],
+    t0 + 1900_000,
+    20,
+  );
+  assert.equal(runElapsedMs(resumed.dashboard.run!, t0 + 1900_000), 65_000);
+  assert.equal(ticketElapsedMs(resumed.dashboard.tickets[0], t0 + 1900_000), 60_000);
+  assert.equal(resumed.dashboard.run?.pausedReason, undefined);
+});
+
+test("runPause and runResume are idempotent and scoped to owning agentId", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-pause-"));
+  const stateDir = join(tmp, "state");
+  const workDir = join(tmp, "repo");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-01T10:50:00.000Z");
+    const owner = { cwd: workDir, workspaceId: "wks_pause", agentId: "agt_owner", now: () => new Date(clock) };
+    const bystander = { cwd: workDir, workspaceId: "wks_pause", agentId: "agt_other", now: () => new Date(clock) };
+
+    assert.equal((await runStart(owner, { title: "Owner task" })).ok, true);
+    assert.equal((await runTicketAdd(owner, { title: "Step 01", status: "working" })).ok, true);
+
+    clock += 30_000;
+    // Different agent ending must NOT pause owner's run
+    assert.equal(await runPause(bystander, "idle"), false);
+    // Owner ending pauses once; second call is idempotent no-op
+    assert.equal(await runPause(owner, "idle"), true);
+    assert.equal(await runPause(owner, "idle"), false);
+
+    clock += 600_000;
+    const whilePaused = await loadState(workDir, { workspaceId: "wks_pause", nowMs: clock });
+    assert.equal(whilePaused.state.dashboard.progress.elapsedMs, 30_000);
+
+    // Bystander starting a turn does NOT resume owner's run; owner does
+    assert.equal(await runResume(bystander), false);
+    assert.equal(await runResume(owner), true);
+    assert.equal(await runResume(owner), false);
+
+    clock += 10_000;
+    const afterResume = await loadState(workDir, { workspaceId: "wks_pause", nowMs: clock });
+    assert.equal(afterResume.state.dashboard.progress.elapsedMs, 40_000);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
     await rm(tmp, { recursive: true, force: true });
   }
 });

@@ -10,6 +10,8 @@ export interface Messages {
   loading: string;
   loadError: string;
   running: string;
+  paused: string;
+  pausedHint: string;
   finished: string;
   completedOf: (done: number, total: number, label: string) => string;
   percentDone: (pct: number) => string;
@@ -62,6 +64,8 @@ const ZH: Messages = {
   loading: "正在加载进度...",
   loadError: "读取进度失败：",
   running: "进行中",
+  paused: "已暂停",
+  pausedHint: "Agent 当前未在运行，计时已暂停",
   finished: "已完成",
   completedOf: (done, total, label) => `${label} 已完成 ${done}/${total}`,
   percentDone: (pct) => `${pct}% 已完成`,
@@ -114,6 +118,8 @@ const EN: Messages = {
   loading: "Loading progress...",
   loadError: "Failed to load progress: ",
   running: "Running",
+  paused: "Paused",
+  pausedHint: "Agent is idle; timer paused",
   finished: "Finished",
   completedOf: (done, total, label) => `${done}/${total} ${label}s done`,
   percentDone: (pct) => `${pct}% done`,
