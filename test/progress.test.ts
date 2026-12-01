@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { formatDuration } from "../shared/format.ts";
 import { reduceEvents, runElapsedMs, ticketElapsedMs, type ProgressEvent } from "../shared/model.ts";
-import { runCommandArgs, runFinish, runShow, runStart, runTicketAdd, runTicketUpdate } from "../server/engine.ts";
-import { loadState } from "../server/store.ts";
+import { runCommandArgs, runFinish, runQuestionAnswer, runQuestionAsk, runShow, runStart, runTicketAdd, runTicketUpdate } from "../server/engine.ts";
+import { loadState, workspaceKey } from "../server/store.ts";
 
 test("real elapsed time accumulates across pause/resume and freezes on done", () => {
   const t0 = Date.parse("2026-12-01T10:00:00.000Z");
@@ -137,6 +138,109 @@ test("engine + CLI full lifecycle works without estimateMinutes and accepts lega
   } finally {
     if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("multiple Paseo workspaces sharing the same directory stay completely isolated", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-multi-ws-"));
+  const stateDir = join(tmp, "state");
+  const sharedDir = join(tmp, "ai-home");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-01T10:30:00.000Z");
+    const wsReq = { cwd: sharedDir, workspaceId: "wks_req_89425041", now: () => new Date(clock) };
+    const wsIpp = { cwd: sharedDir, workspaceId: "wks_ipp_7cd1f57f", now: () => new Date(clock) };
+
+    // Workspace "需求" starts a run and asks a question
+    assert.equal((await runStart(wsReq, { title: "调研需求 #89425041", itemLabel: "Step" })).ok, true);
+    assert.equal((await runTicketAdd(wsReq, { title: "拉取需求详情", status: "working", stage: "Fetch" })).ok, true);
+    assert.equal(
+      (
+        await runQuestionAsk(wsReq, {
+          title: "确认范围",
+          question: "只看主仓吗？",
+          options: [{ letter: "A", label: "是" }],
+          recommend: "A",
+        })
+      ).ok,
+      true,
+    );
+
+    // Switching to workspace "IPP" (same directory!) must NOT show "需求"'s run
+    const ippBefore = await loadState(sharedDir, { workspaceId: wsIpp.workspaceId, nowMs: clock });
+    assert.equal(ippBefore.exists, false);
+    assert.equal(ippBefore.state.dashboard.run, null);
+
+    // Starting a separate run in "IPP" must not overwrite or disturb "需求"
+    clock += 15_000;
+    assert.equal((await runStart(wsIpp, { title: "排查 IPP 告警", itemLabel: "Step" })).ok, true);
+    assert.equal((await runTicketAdd(wsIpp, { title: "检查 SLS 日志", status: "working" })).ok, true);
+
+    const reqState = await loadState(sharedDir, { workspaceId: wsReq.workspaceId, nowMs: clock });
+    const ippState = await loadState(sharedDir, { workspaceId: wsIpp.workspaceId, nowMs: clock });
+
+    assert.equal(reqState.state.dashboard.run?.title, "调研需求 #89425041");
+    assert.equal(reqState.state.dashboard.questions.open.length, 1);
+    assert.equal(ippState.state.dashboard.run?.title, "排查 IPP 告警");
+    assert.equal(ippState.state.dashboard.questions.open.length, 0);
+    assert.notEqual(reqState.file, ippState.file);
+
+    // Answering question in wsReq only affects wsReq
+    assert.equal((await runQuestionAnswer(wsReq, { id: "Q1", choice: "A" })).ok, true);
+    const reqAfter = await loadState(sharedDir, { workspaceId: wsReq.workspaceId, nowMs: clock });
+    assert.equal(reqAfter.state.dashboard.questions.open.length, 0);
+    assert.equal(reqAfter.state.dashboard.questions.answered.length, 1);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("workspaceKey scopes by workspaceId when present and falls back to dir hash otherwise", () => {
+  const withWs = workspaceKey("/Users/expo/ai-home", "wks_7cd1f57f998c3720");
+  const otherWs = workspaceKey("/Users/expo/ai-home", "wks_aaaa1111bbbb2222");
+  const withoutWs = workspaceKey("/Users/expo/ai-home", undefined);
+  const sanitized = workspaceKey("/Users/expo/ai-home", "../weird/id with spaces");
+
+  assert.equal(withWs, "ws-wks_7cd1f57f998c3720");
+  assert.notEqual(withWs, otherWs);
+  assert.match(withoutWs, /^dir-ai-home-[0-9a-f]{12}$/);
+  assert.ok(!sanitized.includes("/") && !sanitized.includes(".."));
+});
+
+test("CLI respects PASEO_WORKSPACE_ID env to isolate workspaces sharing one directory", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-cli-ws-"));
+  const stateDir = join(tmp, "state");
+  const sharedDir = join(tmp, "shared-repo");
+  await mkdir(sharedDir, { recursive: true });
+  const cliEntry = resolve(import.meta.dirname, "..", "server", "cli.ts");
+
+  const runCli = (wsId: string, args: string[]) => {
+    const r = spawnSync(process.execPath, [cliEntry, ...args], {
+      cwd: sharedDir,
+      encoding: "utf8",
+      env: { ...process.env, XDG_STATE_HOME: stateDir, PASEO_WORKSPACE_ID: wsId },
+    });
+    assert.equal(r.status, 0, `cli failed: ${r.stdout} ${r.stderr}`);
+    return r.stdout;
+  };
+
+  try {
+    runCli("wks_alpha", ["start", "Alpha Task"]);
+    runCli("wks_alpha", ["ticket", "add", "Step 01: Alpha work", "--status", "working"]);
+
+    const betaShow = runCli("wks_beta", ["show"]);
+    assert.match(betaShow, /No run yet/);
+
+    runCli("wks_beta", ["start", "Beta Task"]);
+    const alphaShow = runCli("wks_alpha", ["show"]);
+    assert.match(alphaShow, /Alpha Task/);
+    assert.doesNotMatch(alphaShow, /Beta Task/);
+  } finally {
     await rm(tmp, { recursive: true, force: true });
   }
 });

@@ -21,15 +21,22 @@ export async function canonicalDirectory(inputDir: string): Promise<string> {
   }
 }
 
-export function workspaceKey(canonicalDir: string): string {
-  const base = basename(canonicalDir).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+export function workspaceKey(canonicalDir: string, workspaceId?: string | null): string {
+  const cleanId = workspaceId?.trim().replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  if (cleanId) {
+    return `ws-${cleanId.slice(0, 80)}`;
+  }
+  const base = basename(canonicalDir).replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalDir).digest("hex").slice(0, 12);
-  return `${base.slice(0, 40)}-${hash}`;
+  return `dir-${base.slice(0, 40)}-${hash}`;
 }
 
-export async function progressFilePath(directory: string): Promise<{ root: string; file: string }> {
+export async function progressFilePath(
+  directory: string,
+  workspaceId?: string | null,
+): Promise<{ root: string; file: string }> {
   const root = await canonicalDirectory(directory);
-  const file = join(stateRootDir(), `${workspaceKey(root)}.jsonl`);
+  const file = join(stateRootDir(), `${workspaceKey(root, workspaceId)}.jsonl`);
   return { root, file };
 }
 
@@ -65,9 +72,9 @@ export async function appendEvent(file: string, event: ProgressEvent): Promise<v
 
 export async function loadState(
   directory: string,
-  options: { nowMs?: number; staleMinutes?: number } = {},
+  options: { workspaceId?: string | null; nowMs?: number; staleMinutes?: number } = {},
 ): Promise<{ exists: boolean; root: string; file: string; state: ReducedState }> {
-  const { root, file } = await progressFilePath(directory);
+  const { root, file } = await progressFilePath(directory, options.workspaceId);
   const { exists, events } = await readEvents(file);
   const state = reduceEvents(events, options.nowMs ?? Date.now(), options.staleMinutes ?? 20);
   return { exists, root, file, state };

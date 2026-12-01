@@ -15,10 +15,19 @@ import { appendEvent, loadState } from "./store.ts";
 
 export interface ExecutionContext {
   cwd: string;
+  workspaceId?: string;
   agentId?: string;
   questionMode?: QuestionMode;
   staleMinutes?: number;
   now?: () => Date;
+}
+
+function loadCtx(ctx: ExecutionContext, now: Date) {
+  return loadState(ctx.cwd, {
+    workspaceId: ctx.workspaceId,
+    nowMs: now.getTime(),
+    staleMinutes: ctx.staleMinutes ?? 20,
+  });
 }
 
 export interface ActionResult {
@@ -92,7 +101,7 @@ function requireActiveRun(hasRun: boolean, finished: boolean): void {
 export async function runShow(ctx: ExecutionContext): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
   const mode = ctx.questionMode ?? "work_around";
-  const { root, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { root, state } = await loadCtx(ctx, now);
   return { ok: true, text: renderDashboardText(state.dashboard, root, mode, now.getTime()) };
 }
 
@@ -103,7 +112,7 @@ export async function runStart(
   const title = input.title.trim();
   if (!title) return { ok: false, text: "Missing run title." };
   const now = ctx.now?.() ?? new Date();
-  const { file } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file } = await loadCtx(ctx, now);
   const event: ProgressEvent = {
     type: "run.start",
     at: now.toISOString(),
@@ -120,7 +129,7 @@ export async function runFinish(ctx: ExecutionContext, input: { outcome: string 
   const outcome = input.outcome.trim();
   if (!outcome) return { ok: false, text: "Missing outcome summary." };
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   if (!state.dashboard.run) return { ok: false, text: "No run to finish." };
   if (state.dashboard.run.finishedAt) return { ok: true, text: `Run already finished: ${state.dashboard.run.title}` };
   const left = unfinishedItems(state.dashboard);
@@ -145,7 +154,7 @@ export async function runTicketAdd(
   const title = input.title.trim();
   if (!title) return { ok: false, text: "Missing title." };
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     const status = normalizeStatus(input.status) ?? "not_started";
@@ -184,7 +193,7 @@ export async function runTicketUpdate(
   },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     const existing = state.dashboard.tickets.find((t) => t.id.toLowerCase() === input.id.trim().toLowerCase());
@@ -217,7 +226,7 @@ export async function runTicketUpdate(
 
 export async function runTicketRemove(ctx: ExecutionContext, id: string): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   const existing = state.dashboard.tickets.find((t) => t.id.toLowerCase() === id.trim().toLowerCase());
   if (!existing) return { ok: false, text: `Unknown item "${id}".` };
   await appendEvent(file, { type: "ticket.remove", at: now.toISOString(), id: existing.id });
@@ -238,7 +247,7 @@ export async function runQuestionAsk(
   },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     if (!input.options.length) return { ok: false, text: "Provide at least one option." };
@@ -276,7 +285,7 @@ export async function runQuestionAnswer(
   input: { id: string; choice: string; words?: string },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   const existing = [...state.dashboard.questions.open, ...state.dashboard.questions.answered].find(
     (q) => q.id.toLowerCase() === input.id.trim().toLowerCase(),
   );
@@ -296,7 +305,7 @@ export async function runDeliverableAdd(
   input: { title: string; target: string; ticket?: string; kind?: DeliverableKind },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     const id = state.nextIds.deliverable;
@@ -320,7 +329,7 @@ export async function runActivityAdd(
   input: { text: string; ticket?: string },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     const id = state.nextIds.activity;
@@ -339,7 +348,7 @@ export async function runActivityAdd(
 
 export async function runTickerSet(ctx: ExecutionContext, text: string): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     await appendEvent(file, { type: "ticker.set", at: now.toISOString(), text: text.trim(), agentId: ctx.agentId });
@@ -351,7 +360,7 @@ export async function runTickerSet(ctx: ExecutionContext, text: string): Promise
 
 export async function runBlockerSet(ctx: ExecutionContext, input: { reason: string; ticket?: string }): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file, state } = await loadCtx(ctx, now);
   try {
     requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
     const id = state.nextIds.blocker;
@@ -370,7 +379,7 @@ export async function runBlockerSet(ctx: ExecutionContext, input: { reason: stri
 
 export async function runBlockerClear(ctx: ExecutionContext, id: string): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file } = await loadState(ctx.cwd, { nowMs: now.getTime(), staleMinutes: ctx.staleMinutes ?? 20 });
+  const { file } = await loadCtx(ctx, now);
   await appendEvent(file, { type: "blocker.clear", at: now.toISOString(), id: id.trim() });
   return { ok: true, text: `Cleared blocker ${id.trim()}` };
 }

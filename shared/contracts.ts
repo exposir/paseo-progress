@@ -54,6 +54,7 @@ export const getAttentionRpc = defineRpc({
 export const answerQuestionRpc = defineRpc({
   name: "progress.question.answer",
   input: z.object({
+    workspaceId: z.string().optional(),
     workspaceDirectory: z.string().min(1),
     questionId: z.string().min(1),
     choice: z.string().min(1),

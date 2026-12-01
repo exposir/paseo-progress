@@ -51,7 +51,8 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
     queryKey: ["progress-v2", "dashboard", host.id, workspaceId, directory],
     enabled: Boolean(directory),
     queryFn: () => fetchDashboard({ workspaceId, workspaceDirectory: directory! }),
-    refetchInterval: (q) => (q.state.data?.dashboard.run && !q.state.data.dashboard.run.finishedAt ? 2500 : 10000),
+    refetchOnMount: "always",
+    refetchInterval: (q) => (q.state.data?.dashboard.run && !q.state.data.dashboard.run.finishedAt ? 2000 : 4000),
   });
 
   const data = query.data;
@@ -699,6 +700,7 @@ function QuestionCard({
   const submit = useMutation({
     mutationFn: (payload: { choice: string; words?: string }) =>
       answerRpc({
+        workspaceId,
         workspaceDirectory,
         questionId: question.id,
         choice: payload.choice,

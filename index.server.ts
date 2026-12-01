@@ -26,9 +26,13 @@ export default function contribute(server: PluginServerContext) {
     getConfig: () => ({ questionMode, staleMinutes }),
   };
 
-  server.handle(getDashboardRpc, async ({ workspaceDirectory }) => {
+  server.handle(getDashboardRpc, async ({ workspaceId, workspaceDirectory }) => {
     const nowMs = Date.now();
-    const { exists, root, file, state } = await loadState(workspaceDirectory, { nowMs, staleMinutes });
+    const { exists, root, file, state } = await loadState(workspaceDirectory, {
+      workspaceId,
+      nowMs,
+      staleMinutes,
+    });
     return {
       configured: exists && state.dashboard.run !== null,
       root,
@@ -40,9 +44,13 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.handle(getAttentionRpc, async ({ workspaceDirectory }) => {
+  server.handle(getAttentionRpc, async ({ workspaceId, workspaceDirectory }) => {
     const nowMs = Date.now();
-    const { exists, state } = await loadState(workspaceDirectory, { nowMs, staleMinutes });
+    const { exists, state } = await loadState(workspaceDirectory, {
+      workspaceId,
+      nowMs,
+      staleMinutes,
+    });
     const { run, progress, questions, blockers } = state.dashboard;
     return {
       configured: exists && run !== null,
@@ -56,25 +64,28 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.handle(answerQuestionRpc, async ({ workspaceDirectory, questionId, choice, words, agentId }, { paseo }) => {
-    const res = await runQuestionAnswer(
-      { cwd: workspaceDirectory, questionMode, staleMinutes },
-      { id: questionId, choice, words },
-    );
-    let sentToAgent = false;
-    if (res.ok && agentId) {
-      try {
-        const message = words?.trim()
-          ? `${questionId} ${choice.trim()}: ${words.trim()}`
-          : `${questionId} ${choice.trim()}`;
-        await paseo.agents.ref(agentId).send(message);
-        sentToAgent = true;
-      } catch {
-        sentToAgent = false;
+  server.handle(
+    answerQuestionRpc,
+    async ({ workspaceId, workspaceDirectory, questionId, choice, words, agentId }, { paseo }) => {
+      const res = await runQuestionAnswer(
+        { cwd: workspaceDirectory, workspaceId, questionMode, staleMinutes },
+        { id: questionId, choice, words },
+      );
+      let sentToAgent = false;
+      if (res.ok && agentId) {
+        try {
+          const message = words?.trim()
+            ? `${questionId} ${choice.trim()}: ${words.trim()}`
+            : `${questionId} ${choice.trim()}`;
+          await paseo.agents.ref(agentId).send(message);
+          sentToAgent = true;
+        } catch {
+          sentToAgent = false;
+        }
       }
-    }
-    return { recorded: res.ok, sentToAgent };
-  });
+      return { recorded: res.ok, sentToAgent };
+    },
+  );
 
   attachProgressTools(server, configReader);
 

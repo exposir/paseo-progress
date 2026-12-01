@@ -41,6 +41,7 @@ function execCtx(context: AgentToolContext, config: RuntimeConfigReader): Execut
   const { questionMode, staleMinutes } = config.getConfig();
   return {
     cwd: context.agent.cwd,
+    workspaceId: context.agent.workspaceId ?? undefined,
     agentId: context.agent.id,
     questionMode,
     staleMinutes,
@@ -186,5 +187,8 @@ export function attachProgressTools(server: PluginServerContext, config: Runtime
   server.addHook("agent.open.before", async ({ request }) => ({
     ...request,
     tools: [...request.tools, ...tools],
+    env: request.workspaceId
+      ? { ...request.env, PASEO_WORKSPACE_ID: request.workspaceId }
+      : request.env,
   }));
 }
