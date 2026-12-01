@@ -1,25 +1,114 @@
 # paseo-progress
 
-A clean, lightweight Paseo workspace progress dashboard built around **real elapsed time** instead of guessed time estimates.
+English | [简体中文](README.zh-CN.md)
 
-## Why
+A lightweight Paseo workspace progress dashboard built around **real elapsed time** and **per-workspace isolation**.
 
-- **Real time, not fake estimates**: Shows live wall-clock elapsed duration for the run and actual accumulated working time per step (`已用 3 分 12 秒` while running, `耗时 2 分钟` when finished, blank before start).
-- **Honest progress bar**: Equal-weight step segments (`done / active`) rather than weighting progress bars by guessed minutes.
-- **No false "stuck" alarms**: Only flags explicit `blocked` items, manual blockers, or steps silent beyond a configurable real inactivity threshold (default `20m`, can be turned off in Settings).
-- **Zero nagging**: No skill-installer banners, no launcher banners, and never touches or overwrites your `~/.agents/skills`, `~/.claude/skills`, or `~/.gemini/config/skills` folders.
-- **Drop-in tool compatibility**: Registers the standard 11 `progress_*` MCP tools (`progress_show`, `progress_start`, `progress_ticket_add`, `progress_ticket_update`, `progress_question_ask`, `progress_question_answer`, `progress_deliverable_add`, `progress_activity_add`, `progress_ticker`, `progress_finish`, `paseo_progress`). `estimateMinutes` is accepted optionally for backwards compatibility and ignored.
+> **Origin**: Inspired by and clean-room reimplemented from [`stevecastaneda/paseo-plugins/progress`](https://github.com/stevecastaneda/paseo-plugins/tree/main/progress) (MIT). It keeps drop-in compatibility with all 11 `progress_*` MCP agent tools and the `paseo-progress` CLI contract, while redesigning the underlying data model, storage isolation, and UI to remove guessed estimates and false alerts.
 
-## Local install
+## What Improved vs. Upstream `stevecastaneda/progress`
+
+| Area | Upstream `stevecastaneda/progress` | `exposir/paseo-progress` |
+| --- | --- | --- |
+| **Time display** | Requires agents to guess `estimateMinutes` up front and displays `doneMin / totalMin` | Measures **real wall-clock time**: live ticking elapsed time for the active run and accumulated working duration per step (`working` live, `done` frozen, `blocked` paused, `not_started` blank) |
+| **Progress bar** | Weighted by guessed minute estimates | Equal-weight step segments (`done / active`), plus smooth partial fill only when a real measurable job reports `--progress` |
+| **"Stuck" alerts** | Flags a working step as red "Stuck" the moment it passes its guessed estimate (e.g., 3 minutes) | Never alarms on guessed time; flags explicit `blocked` / manual blockers immediately, and optionally flags real inactivity only after a configurable threshold (default `20m`, can be turned off) |
+| **Multi-workspace isolation** | Workspaces sharing one checkout directory can share the same state | Scoped by Paseo **`workspaceId`** (`ws-<workspaceId>.jsonl`) across MCP tools, `PASEO_WORKSPACE_ID` CLI env, and RPCs — switching between workspaces under the same repo syncs cleanly with zero bleed |
+| **Skill directory safety** | Bundled `repairSkill()` can overwrite symlinks matching `.../skills/paseo-progress`, and shows persistent "skill path occupied" banners | Never writes to or modifies `~/.agents/skills`, `~/.claude/skills`, or `~/.gemini/config/skills`; zero nagging banners |
+| **Codebase footprint** | Monorepo package with embedded PDF/video/HTML previewers and migration banners | Focused, minimal TypeScript + React Native plugin (~1.2k LOC) with zero external runtime dependencies beyond Paseo's standard SDK |
+
+## Features
+
+- **Real elapsed timers**: Tracks `workingSince` and accumulated `elapsedMs` per step; pauses cleanly when `blocked`, resumes without double-counting, and freezes once `done`.
+- **Workspace-isolated storage**: Append-only JSONL logs under `~/.local/state/paseo-progress-v2/` (or `$XDG_STATE_HOME/paseo-progress-v2/`), outside your git repositories.
+- **Interactive decision questions**: Agents post structured options with a recommendation; clicking an option or typing a custom reply records the answer and sends it straight back to the asking agent.
+- **Composer pill**: Shows open questions, blockers, or active step/elapsed summary above the composer; clicking opens the Explorer Progress panel.
+- **Deliverables, activity feed & run history**: Keeps artifacts, milestone notes, and previous completed runs in clean tabs.
+- **Bilingual UI**: Supports `简体中文` and `English` (configurable in Settings).
+
+## Installation
+
+### From GitHub
 
 ```bash
+paseo plugin install github:exposir/paseo-progress --id progress
+```
+
+### From a local checkout (for development)
+
+```bash
+git clone https://github.com/exposir/paseo-progress.git
+cd paseo-progress
 npm install
 npm run typecheck
 npm test
 paseo plugin install /absolute/path/to/paseo-progress --id progress
 ```
 
-## Development
+Make sure Paseo agent tools (`daemon.mcp.injectIntoAgents: true`) and plugins (`pluginsEnabled: true`) are enabled in `~/.paseo/config.json`. Open the panel via the workspace **Explorer → Progress** tab or `Cmd+K` → **Open Progress**.
+
+## Agent Tools & CLI Compatibility
+
+When an agent session opens in Paseo, the plugin automatically attaches all 11 standard tools and injects `PASEO_WORKSPACE_ID` into the session environment:
+
+- `progress_show`
+- `progress_start`
+- `progress_ticket_add` (`estimateMinutes` is optional and ignored for backward compatibility)
+- `progress_ticket_update` (`estimateMinutes` is optional and ignored)
+- `progress_question_ask`
+- `progress_question_answer`
+- `progress_deliverable_add`
+- `progress_activity_add`
+- `progress_ticker`
+- `progress_finish`
+- `paseo_progress` (CLI-style argument list)
+
+Standalone CLI usage (when running outside MCP tools):
+
+```bash
+node server/cli.ts start "Investigate issue" --item-label Step
+node server/cli.ts ticket add "Step 01: Inspect logs" --status working --stage Fetch
+node server/cli.ts ticket update T01 --status done
+node server/cli.ts finish "Root cause confirmed"
+node server/cli.ts show
+```
+
+When `PASEO_WORKSPACE_ID` is set, CLI commands automatically target that workspace's isolated log; otherwise they fall back to a directory-hashed file (`dir-<slug>-<hash>.jsonl`).
+
+## Settings
+
+Under **Settings → Plugins → Progress**:
+
+- **Question mode**: `Stop` / `Work around` (default) / `Keep building`
+- **Inactivity alert**: `Off` / `10m` / `20m` (default) / `30m` / `60m`
+- **Language**: `Auto` / `简体中文` / `English`
+
+## Project Structure
+
+```text
+paseo-progress/
+├── paseo-plugin.json      # Plugin manifest (id: "progress", paseo >= 0.18.1)
+├── index.client.tsx       # Client entry: Explorer panel, Command Center, Settings, Composer pill
+├── index.server.ts        # Server entry: RPC handlers, settings, MCP tool hook
+├── shared/
+│   ├── model.ts           # Event schemas, pure reducer, real elapsed time & blocker derivation
+│   ├── format.ts          # Duration/relative-time formatting and plain-text dashboard renderer
+│   └── contracts.ts       # Zod RPC & settings contracts
+├── server/
+│   ├── store.ts           # Workspace-scoped JSONL persistence
+│   ├── engine.ts          # Unified command engine shared by MCP tools and CLI
+│   ├── tools.ts           # 11 Paseo agent tool definitions + PASEO_WORKSPACE_ID injection
+│   └── cli.ts             # Standalone Node 22+ CLI entry
+├── client/
+│   ├── panel.tsx          # Live Explorer dashboard UI (React Native primitives)
+│   ├── pills.tsx          # Composer status pill
+│   ├── settings.tsx       # Plugin settings screen
+│   └── i18n.ts            # zh-CN / en strings
+└── test/
+    └── progress.test.ts   # Unit & CLI isolation test suite
+```
+
+## Verification
 
 ```bash
 npm run typecheck
@@ -29,4 +118,4 @@ paseo plugin reload progress
 
 ## License
 
-MIT
+MIT © 2026 exposir. Inspired by [`stevecastaneda/paseo-plugins`](https://github.com/stevecastaneda/paseo-plugins) (MIT).
