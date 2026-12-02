@@ -2,6 +2,7 @@ import { parseArgs } from "node:util";
 import { renderDashboardText } from "../shared/format.ts";
 import {
   DELIVERABLE_KINDS,
+  findNextStartableTicket,
   TICKET_STATUSES,
   unfinishedItems,
   type DeliverableKind,
@@ -12,7 +13,7 @@ import {
   type QuestionOption,
   type TicketStatus,
 } from "../shared/model.ts";
-import { appendEvent, loadState } from "./store.ts";
+import { appendEvent, loadState, withStateLock } from "./store.ts";
 
 export interface ExecutionContext {
   cwd: string;
@@ -32,6 +33,24 @@ function loadCtx(ctx: ExecutionContext, now: Date) {
     nowMs: now.getTime(),
     staleMinutes: ctx.staleMinutes ?? 20,
   });
+}
+
+function withLockedCtx<T>(
+  ctx: ExecutionContext,
+  now: Date,
+  task: (loaded: Awaited<ReturnType<typeof loadState>>) => Promise<T>,
+): Promise<T> {
+  return withStateLock(
+    ctx.cwd,
+    {
+      workspaceId: ctx.workspaceId,
+      agentId: ctx.agentId,
+      streamKey: ctx.streamKey,
+      nowMs: now.getTime(),
+      staleMinutes: ctx.staleMinutes ?? 20,
+    },
+    task,
+  );
 }
 
 export interface ActionResult {
@@ -111,81 +130,110 @@ export async function runShow(ctx: ExecutionContext): Promise<ActionResult> {
 
 export async function runStart(
   ctx: ExecutionContext,
-  input: { title: string; subtitle?: string; itemLabel?: string },
+  input: { title: string; subtitle?: string; itemLabel?: string; steps?: readonly string[] },
 ): Promise<ActionResult> {
   const title = input.title.trim();
   if (!title) return { ok: false, text: "Missing run title." };
+  const steps = (input.steps ?? []).map((s) => s.trim()).filter(Boolean);
   const now = ctx.now?.() ?? new Date();
-  const { file } = await loadCtx(ctx, now);
   const event: ProgressEvent = {
     type: "run.start",
     at: now.toISOString(),
     title,
     subtitle: input.subtitle?.trim() || undefined,
     itemLabel: input.itemLabel?.trim() || "Step",
+    steps: steps.length > 0 ? steps : undefined,
     agentId: ctx.agentId,
   };
-  await appendEvent(file, event);
-  const mode = ctx.questionMode ?? "work_around";
-  return { ok: true, text: `Started run: ${title}\n${MODE_INSTRUCTIONS[mode]}` };
+  try {
+    await withStateLock(
+      ctx.cwd,
+      {
+        workspaceId: ctx.workspaceId,
+        agentId: ctx.agentId,
+        streamKey: ctx.streamKey,
+        nowMs: now.getTime(),
+        staleMinutes: ctx.staleMinutes ?? 20,
+      },
+      async ({ file }) => appendEvent(file, event),
+    );
+    const mode = ctx.questionMode ?? "work_around";
+    const stepLines = steps.map(
+      (stepTitle, i) => `  T${String(i + 1).padStart(2, "0")} (${i === 0 ? "working" : "not_started"}): ${stepTitle}`,
+    );
+    const summary =
+      stepLines.length > 0
+        ? `Started run: ${title}\n${stepLines.join("\n")}\n${MODE_INSTRUCTIONS[mode]}`
+        : `Started run: ${title}\n${MODE_INSTRUCTIONS[mode]}`;
+    return { ok: true, text: summary };
+  } catch (err) {
+    return { ok: false, text: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export async function runPause(ctx: ExecutionContext, reason: PauseReason = "idle"): Promise<boolean> {
   const now = ctx.now?.() ?? new Date();
-  let loaded = await loadCtx(ctx, now);
-  if ((!loaded.exists || !loaded.state.dashboard.run) && ctx.workspaceId && ctx.agentId && !ctx.streamKey) {
-    loaded = await loadState(ctx.cwd, {
-      workspaceId: ctx.workspaceId,
-      nowMs: now.getTime(),
-      staleMinutes: ctx.staleMinutes ?? 20,
+  const pauseIn = (target: ExecutionContext): Promise<"handled" | "missing" | "ignored"> =>
+    withLockedCtx(target, now, async (loaded) => {
+      const run = loaded.state.dashboard.run;
+      if (!loaded.exists || !run) return "missing";
+      if (run.finishedAt || !run.activeSince) return "ignored";
+      if (run.agentId && target.agentId && run.agentId !== target.agentId) return "ignored";
+      await appendEvent(loaded.file, {
+        type: "run.pause",
+        at: now.toISOString(),
+        reason,
+        agentId: target.agentId,
+      });
+      return "handled";
     });
-  }
-  const run = loaded.state.dashboard.run;
-  if (!loaded.exists || !run || run.finishedAt || !run.activeSince) return false;
-  if (run.agentId && ctx.agentId && run.agentId !== ctx.agentId) return false;
-  await appendEvent(loaded.file, {
-    type: "run.pause",
-    at: now.toISOString(),
-    reason,
-    agentId: ctx.agentId,
-  });
-  return true;
+  const primary = await pauseIn(ctx);
+  if (primary === "handled") return true;
+  if (primary !== "missing" || !ctx.workspaceId || !ctx.agentId || ctx.streamKey) return false;
+  return (await pauseIn({ ...ctx, agentId: undefined })) === "handled";
 }
 
 export async function runResume(ctx: ExecutionContext): Promise<boolean> {
   const now = ctx.now?.() ?? new Date();
-  let loaded = await loadCtx(ctx, now);
-  if ((!loaded.exists || !loaded.state.dashboard.run) && ctx.workspaceId && ctx.agentId && !ctx.streamKey) {
-    loaded = await loadState(ctx.cwd, {
-      workspaceId: ctx.workspaceId,
-      nowMs: now.getTime(),
-      staleMinutes: ctx.staleMinutes ?? 20,
+  const resumeIn = (target: ExecutionContext): Promise<"handled" | "missing" | "ignored"> =>
+    withLockedCtx(target, now, async (loaded) => {
+      const run = loaded.state.dashboard.run;
+      if (!loaded.exists || !run) return "missing";
+      if (run.finishedAt || run.activeSince) return "ignored";
+      if (run.agentId && target.agentId && run.agentId !== target.agentId) return "ignored";
+      await appendEvent(loaded.file, {
+        type: "run.resume",
+        at: now.toISOString(),
+        agentId: target.agentId,
+      });
+      return "handled";
     });
-  }
-  const run = loaded.state.dashboard.run;
-  if (!loaded.exists || !run || run.finishedAt || run.activeSince) return false;
-  if (run.agentId && ctx.agentId && run.agentId !== ctx.agentId) return false;
-  await appendEvent(loaded.file, {
-    type: "run.resume",
-    at: now.toISOString(),
-    agentId: ctx.agentId,
-  });
-  return true;
+  const primary = await resumeIn(ctx);
+  if (primary === "handled") return true;
+  if (primary !== "missing" || !ctx.workspaceId || !ctx.agentId || ctx.streamKey) return false;
+  return (await resumeIn({ ...ctx, agentId: undefined })) === "handled";
 }
 
 export async function runFinish(ctx: ExecutionContext, input: { outcome: string }): Promise<ActionResult> {
   const outcome = input.outcome.trim();
   if (!outcome) return { ok: false, text: "Missing outcome summary." };
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
-  if (!state.dashboard.run) return { ok: false, text: "No run to finish." };
-  if (state.dashboard.run.finishedAt) return { ok: true, text: `Run already finished: ${state.dashboard.run.title}` };
-  const left = unfinishedItems(state.dashboard);
-  if (left.length > 0) {
-    return { ok: false, text: `Cannot finish yet. Still open: ${left.join("; ")}.` };
+  try {
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      if (!state.dashboard.run) return { ok: false, text: "No run to finish." };
+      if (state.dashboard.run.finishedAt) {
+        return { ok: true, text: `Run already finished: ${state.dashboard.run.title}` };
+      }
+      const left = unfinishedItems(state.dashboard);
+      if (left.length > 0) {
+        return { ok: false, text: `Cannot finish yet. Still open: ${left.join("; ")}.` };
+      }
+      await appendEvent(file, { type: "run.finish", at: now.toISOString(), outcome });
+      return { ok: true, text: `Finished run: ${state.dashboard.run.title} — ${outcome}` };
+    });
+  } catch (err) {
+    return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
-  await appendEvent(file, { type: "run.finish", at: now.toISOString(), outcome });
-  return { ok: true, text: `Finished run: ${state.dashboard.run.title} — ${outcome}` };
 }
 
 export async function runTicketAdd(
@@ -202,24 +250,33 @@ export async function runTicketAdd(
   const title = input.title.trim();
   if (!title) return { ok: false, text: "Missing title." };
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    const status = normalizeStatus(input.status) ?? "not_started";
-    const id = state.nextIds.ticket;
-    await appendEvent(file, {
-      type: "ticket.add",
-      at: now.toISOString(),
-      id,
-      title,
-      status,
-      stage: input.stage?.trim() || undefined,
-      note: input.note?.trim() || undefined,
-      waitsFor: input.waitsFor?.trim() || undefined,
-      source: input.source?.trim() || undefined,
-      agentId: ctx.agentId,
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const requestedStatus = normalizeStatus(input.status) ?? "not_started";
+      const activeWorking = state.dashboard.tickets.find((t) => t.status === "working");
+      const status = requestedStatus === "working" && activeWorking ? "not_started" : requestedStatus;
+      const id = state.nextIds.ticket;
+      await appendEvent(file, {
+        type: "ticket.add",
+        at: now.toISOString(),
+        id,
+        title,
+        status,
+        stage: input.stage?.trim() || undefined,
+        note: input.note?.trim() || undefined,
+        waitsFor: input.waitsFor?.trim() || undefined,
+        source: input.source?.trim() || undefined,
+        agentId: ctx.agentId,
+      });
+      if (requestedStatus === "working" && activeWorking) {
+        return {
+          ok: true,
+          text: `Added ${id}: ${title} (queued as not_started while ${activeWorking.id} is active; keep work done together in one step)`,
+        };
+      }
+      return { ok: true, text: `Added ${id}: ${title} (${status})` };
     });
-    return { ok: true, text: `Added ${id}: ${title} (${status})` };
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -238,35 +295,60 @@ export async function runTicketUpdate(
     progress?: number | string;
     eta?: string;
     detail?: string;
+    startNext?: boolean;
   },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    const existing = state.dashboard.tickets.find((t) => t.id.toLowerCase() === input.id.trim().toLowerCase());
-    if (!existing) return { ok: false, text: `Unknown item "${input.id}".` };
-    const status = normalizeStatus(input.status);
-    const progress = normalizePercent(input.progress);
-    await appendEvent(file, {
-      type: "ticket.update",
-      at: now.toISOString(),
-      id: existing.id,
-      status,
-      stage: input.stage,
-      title: input.title?.trim() || undefined,
-      note: input.note,
-      waitsFor: input.waitsFor,
-      source: input.source,
-      progress,
-      eta: input.eta,
-      detail: input.detail,
-      agentId: ctx.agentId,
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const existing = state.dashboard.tickets.find((t) => t.id.toLowerCase() === input.id.trim().toLowerCase());
+      if (!existing) return { ok: false, text: `Unknown item "${input.id}".` };
+      const status = normalizeStatus(input.status);
+      const progress = normalizePercent(input.progress);
+      const resultingStatus = status ?? existing.status;
+      const completesNow =
+        status !== undefined &&
+        status !== existing.status &&
+        (resultingStatus === "done" || resultingStatus === "skipped");
+      const prevWorking =
+        status === "working"
+          ? state.dashboard.tickets.find((t) => t.status === "working" && t.id !== existing.id)
+          : undefined;
+      const nextCandidate =
+        input.startNext &&
+        completesNow &&
+        !state.dashboard.tickets.some((t) => t.status === "working" && t.id !== existing.id)
+          ? findNextStartableTicket(state.dashboard.tickets, existing.id)
+          : undefined;
+      const stage = input.stage?.trim();
+      const note = input.note?.trim();
+      const waitsFor = input.waitsFor?.trim();
+      const source = input.source?.trim();
+      const detail = input.detail?.trim();
+      await appendEvent(file, {
+        type: "ticket.update",
+        at: now.toISOString(),
+        id: existing.id,
+        status,
+        stage,
+        title: input.title?.trim() || undefined,
+        note,
+        waitsFor,
+        source,
+        progress,
+        eta: input.eta?.trim(),
+        detail,
+        startNext: input.startNext || undefined,
+        agentId: ctx.agentId,
+      });
+      const parts: string[] = [resultingStatus];
+      if (stage) parts.push(`stage=${stage}`);
+      if (detail) parts.push(detail);
+      if (prevWorking) parts.push(`paused ${prevWorking.id} -> not_started`);
+      if (nextCandidate) parts.push(`started ${nextCandidate.id}`);
+      return { ok: true, text: `Updated ${existing.id}: ${parts.join(", ")}` };
     });
-    const parts: string[] = [status ?? existing.status];
-    if (input.stage) parts.push(`stage=${input.stage}`);
-    if (input.detail) parts.push(input.detail);
-    return { ok: true, text: `Updated ${existing.id}: ${parts.join(", ")}` };
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -274,11 +356,24 @@ export async function runTicketUpdate(
 
 export async function runTicketRemove(ctx: ExecutionContext, id: string): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
-  const existing = state.dashboard.tickets.find((t) => t.id.toLowerCase() === id.trim().toLowerCase());
-  if (!existing) return { ok: false, text: `Unknown item "${id}".` };
-  await appendEvent(file, { type: "ticket.remove", at: now.toISOString(), id: existing.id });
-  return { ok: true, text: `Removed ${existing.id}` };
+  try {
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const existing = state.dashboard.tickets.find((t) => t.id.toLowerCase() === id.trim().toLowerCase());
+      if (!existing) return { ok: false, text: `Unknown item "${id}".` };
+      const next =
+        existing.status === "working"
+          ? findNextStartableTicket(state.dashboard.tickets, existing.id)
+          : undefined;
+      await appendEvent(file, { type: "ticket.remove", at: now.toISOString(), id: existing.id });
+      return {
+        ok: true,
+        text: next ? `Removed ${existing.id}; activated ${next.id}` : `Removed ${existing.id}`,
+      };
+    });
+  } catch (err) {
+    return { ok: false, text: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export async function runQuestionAsk(
@@ -295,34 +390,35 @@ export async function runQuestionAsk(
   },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    if (!input.options.length) return { ok: false, text: "Provide at least one option." };
-    const id = state.nextIds.question;
-    await appendEvent(file, {
-      type: "question.ask",
-      at: now.toISOString(),
-      id,
-      title: input.title.trim(),
-      question: input.question.trim(),
-      options: input.options,
-      recommend: input.recommend.trim(),
-      big: input.big?.trim() || undefined,
-      background: input.background?.trim() || undefined,
-      files: input.files,
-      ticketId: input.ticket?.trim() || undefined,
-      agentId: ctx.agentId,
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      if (!input.options.length) return { ok: false, text: "Provide at least one option." };
+      const id = state.nextIds.question;
+      await appendEvent(file, {
+        type: "question.ask",
+        at: now.toISOString(),
+        id,
+        title: input.title.trim(),
+        question: input.question.trim(),
+        options: input.options,
+        recommend: input.recommend.trim(),
+        big: input.big?.trim() || undefined,
+        background: input.background?.trim() || undefined,
+        files: input.files,
+        ticketId: input.ticket?.trim() || undefined,
+        agentId: ctx.agentId,
+      });
+      const mode = ctx.questionMode ?? "work_around";
+      const guidance =
+        mode === "keep_building" && input.big
+          ? "Marked --big: hold affected work until the user answers."
+          : MODE_INSTRUCTIONS[mode];
+      return {
+        ok: true,
+        text: `Asked ${id}: ${input.title.trim()}\n${guidance}\nRecord the reply with progress_question_answer(id="${id}", choice, words).`,
+      };
     });
-    const mode = ctx.questionMode ?? "work_around";
-    const guidance =
-      mode === "keep_building" && input.big
-        ? "Marked --big: hold affected work until the user answers."
-        : MODE_INSTRUCTIONS[mode];
-    return {
-      ok: true,
-      text: `Asked ${id}: ${input.title.trim()}\n${guidance}\nRecord the reply with progress_question_answer(id="${id}", choice, words).`,
-    };
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -333,19 +429,25 @@ export async function runQuestionAnswer(
   input: { id: string; choice: string; words?: string },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
-  const existing = [...state.dashboard.questions.open, ...state.dashboard.questions.answered].find(
-    (q) => q.id.toLowerCase() === input.id.trim().toLowerCase(),
-  );
-  if (!existing) return { ok: false, text: `Unknown question "${input.id}".` };
-  await appendEvent(file, {
-    type: "question.answer",
-    at: now.toISOString(),
-    id: existing.id,
-    choice: input.choice.trim(),
-    words: input.words?.trim() || undefined,
-  });
-  return { ok: true, text: `Recorded answer for ${existing.id}: ${input.choice.trim()}` };
+  try {
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      const existing = [...state.dashboard.questions.open, ...state.dashboard.questions.answered].find(
+        (q) => q.id.toLowerCase() === input.id.trim().toLowerCase(),
+      );
+      if (!existing) return { ok: false, text: `Unknown question "${input.id}".` };
+      const choice = input.choice.trim();
+      await appendEvent(file, {
+        type: "question.answer",
+        at: now.toISOString(),
+        id: existing.id,
+        choice,
+        words: input.words?.trim() || undefined,
+      });
+      return { ok: true, text: `Recorded answer for ${existing.id}: ${choice}` };
+    });
+  } catch (err) {
+    return { ok: false, text: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export async function runDeliverableAdd(
@@ -353,20 +455,21 @@ export async function runDeliverableAdd(
   input: { title: string; target: string; ticket?: string; kind?: DeliverableKind },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    const id = state.nextIds.deliverable;
-    await appendEvent(file, {
-      type: "deliverable.add",
-      at: now.toISOString(),
-      id,
-      title: input.title.trim(),
-      target: input.target.trim(),
-      ticketId: input.ticket?.trim() || undefined,
-      kind: input.kind,
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const id = state.nextIds.deliverable;
+      await appendEvent(file, {
+        type: "deliverable.add",
+        at: now.toISOString(),
+        id,
+        title: input.title.trim(),
+        target: input.target.trim(),
+        ticketId: input.ticket?.trim() || undefined,
+        kind: input.kind,
+      });
+      return { ok: true, text: `Added deliverable ${id}: ${input.title.trim()} (${input.target.trim()})` };
     });
-    return { ok: true, text: `Added deliverable ${id}: ${input.title.trim()} (${input.target.trim()})` };
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -377,18 +480,19 @@ export async function runActivityAdd(
   input: { text: string; ticket?: string },
 ): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    const id = state.nextIds.activity;
-    await appendEvent(file, {
-      type: "activity.add",
-      at: now.toISOString(),
-      id,
-      text: input.text.trim(),
-      ticketId: input.ticket?.trim() || undefined,
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const id = state.nextIds.activity;
+      await appendEvent(file, {
+        type: "activity.add",
+        at: now.toISOString(),
+        id,
+        text: input.text.trim(),
+        ticketId: input.ticket?.trim() || undefined,
+      });
+      return { ok: true, text: `Logged activity ${id}: ${input.text.trim()}` };
     });
-    return { ok: true, text: `Logged activity ${id}: ${input.text.trim()}` };
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -396,11 +500,13 @@ export async function runActivityAdd(
 
 export async function runTickerSet(ctx: ExecutionContext, text: string): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    await appendEvent(file, { type: "ticker.set", at: now.toISOString(), text: text.trim(), agentId: ctx.agentId });
-    return { ok: true, text: text.trim() ? `Ticker: ${text.trim()}` : "Cleared ticker." };
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const value = text.trim();
+      await appendEvent(file, { type: "ticker.set", at: now.toISOString(), text: value, agentId: ctx.agentId });
+      return { ok: true, text: value ? `Ticker: ${value}` : "Cleared ticker." };
+    });
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -408,18 +514,19 @@ export async function runTickerSet(ctx: ExecutionContext, text: string): Promise
 
 export async function runBlockerSet(ctx: ExecutionContext, input: { reason: string; ticket?: string }): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file, state } = await loadCtx(ctx, now);
   try {
-    requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
-    const id = state.nextIds.blocker;
-    await appendEvent(file, {
-      type: "blocker.set",
-      at: now.toISOString(),
-      id,
-      reason: input.reason.trim(),
-      ticketId: input.ticket?.trim() || undefined,
+    return await withLockedCtx(ctx, now, async ({ file, state }) => {
+      requireActiveRun(Boolean(state.dashboard.run), Boolean(state.dashboard.run?.finishedAt));
+      const id = state.nextIds.blocker;
+      await appendEvent(file, {
+        type: "blocker.set",
+        at: now.toISOString(),
+        id,
+        reason: input.reason.trim(),
+        ticketId: input.ticket?.trim() || undefined,
+      });
+      return { ok: true, text: `Flagged blocker ${id}: ${input.reason.trim()}` };
     });
-    return { ok: true, text: `Flagged blocker ${id}: ${input.reason.trim()}` };
   } catch (err) {
     return { ok: false, text: err instanceof Error ? err.message : String(err) };
   }
@@ -427,19 +534,24 @@ export async function runBlockerSet(ctx: ExecutionContext, input: { reason: stri
 
 export async function runBlockerClear(ctx: ExecutionContext, id: string): Promise<ActionResult> {
   const now = ctx.now?.() ?? new Date();
-  const { file } = await loadCtx(ctx, now);
-  await appendEvent(file, { type: "blocker.clear", at: now.toISOString(), id: id.trim() });
-  return { ok: true, text: `Cleared blocker ${id.trim()}` };
+  try {
+    return await withLockedCtx(ctx, now, async ({ file }) => {
+      await appendEvent(file, { type: "blocker.clear", at: now.toISOString(), id: id.trim() });
+      return { ok: true, text: `Cleared blocker ${id.trim()}` };
+    });
+  } catch (err) {
+    return { ok: false, text: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 const HELP_TEXT = `Usage: paseo-progress <command>
 
 Commands:
   show
-  start "<title>" [--subtitle <text>] [--item-label Step|Ticket]
+  start "<title>" [--subtitle <text>] [--item-label Step|Ticket] [--step "<step 1>" --step "<step 2>" ...]
   finish "<outcome>"
   ticket add "<title>" [--status not_started|working|blocked|done|skipped] [--stage <name>] [--note <text>] [--waits-for <id>] [--source <ref>]
-  ticket update <id> [--status <status>] [--stage <name>] [--title <text>] [--note <text>] [--waits-for <id>] [--source <ref>] [--progress <pct>] [--eta <time>] [--detail <text>]
+  ticket update <id> [--status <status>] [--next] [--stage <name>] [--title <text>] [--note <text>] [--waits-for <id>] [--source <ref>] [--progress <pct>] [--eta <time>] [--detail <text>]
   ticket remove <id>
   question ask "<title>" "<question>" --option "A=Label | Consequence" ... --recommend <A> [--big <reason>] [--background <text>] [--file <path>] [--ticket <id>]
   question answer <id> <choice> [--words <text>]
@@ -448,7 +560,10 @@ Commands:
   ticker set "<text>" | ticker clear
   stuck set "<reason>" [--ticket <id>] | stuck clear <id>
 
-Note: --estimate is accepted for compatibility and ignored; the dashboard tracks real elapsed time.`;
+Notes:
+- start --step: the first step is working; later steps queue as not_started.
+- ticket update --next: use with --status done|skipped to start the next queued step in the same transition.
+- --estimate is accepted for compatibility and ignored; the dashboard tracks real elapsed time.`;
 
 /** CLI-compatible argument dispatcher shared by `paseo_progress` tool and standalone CLI. */
 export async function runCommandArgs(args: readonly string[], ctx: ExecutionContext): Promise<ActionResult> {
@@ -464,12 +579,17 @@ export async function runCommandArgs(args: readonly string[], ctx: ExecutionCont
       const parsed = parseArgs({
         args: args.slice(1),
         allowPositionals: true,
-        options: { subtitle: { type: "string" }, "item-label": { type: "string" } },
+        options: {
+          subtitle: { type: "string" },
+          "item-label": { type: "string" },
+          step: { type: "string", multiple: true },
+        },
       });
       return runStart(ctx, {
         title: parsed.positionals[0] ?? "",
         subtitle: parsed.values.subtitle,
         itemLabel: parsed.values["item-label"],
+        steps: parsed.values.step,
       });
     }
 
@@ -516,6 +636,7 @@ export async function runCommandArgs(args: readonly string[], ctx: ExecutionCont
           progress: { type: "string" },
           eta: { type: "string" },
           detail: { type: "string" },
+          next: { type: "boolean" },
         },
       });
       return runTicketUpdate(ctx, {
@@ -529,6 +650,7 @@ export async function runCommandArgs(args: readonly string[], ctx: ExecutionCont
         progress: parsed.values.progress,
         eta: parsed.values.eta,
         detail: parsed.values.detail,
+        startNext: parsed.values.next,
       });
     }
 

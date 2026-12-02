@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readdir, readFile, realpath } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { WorkspaceStreamSummary } from "../shared/contracts.ts";
 import { progressEventSchema, reduceEvents, type ProgressEvent, type ReducedState } from "../shared/model.ts";
 
 const STATE_FOLDER = "paseo-progress-v2";
+const LOCK_TIMEOUT_MS = 15_000;
+const LOCK_STALE_MS = 5_000;
 
 export function stateRootDir(): string {
   const xdg = process.env.XDG_STATE_HOME?.trim();
@@ -84,7 +86,12 @@ export async function readEvents(file: string): Promise<{ exists: boolean; event
 
 export async function appendEvent(file: string, event: ProgressEvent): Promise<void> {
   await mkdir(stateRootDir(), { recursive: true });
-  await appendFile(file, `${JSON.stringify(event)}\n`, "utf8");
+  const parsed = progressEventSchema.safeParse(event);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => `${issue.path.join(".") || "<event>"}: ${issue.message}`);
+    throw new Error(`Invalid progress event: ${issues.join("; ")}`);
+  }
+  await appendFile(file, `${JSON.stringify(parsed.data)}\n`, "utf8");
 }
 
 export interface LoadOptions {
@@ -95,14 +102,74 @@ export interface LoadOptions {
   staleMinutes?: number;
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+async function withFileLock<T>(file: string, task: () => Promise<T>): Promise<T> {
+  await mkdir(stateRootDir(), { recursive: true });
+  const lockFile = `${file}.lock`;
+  const startedAt = Date.now();
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+
+  while (!handle) {
+    try {
+      handle = await open(lockFile, "wx");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (Date.now() - startedAt >= LOCK_TIMEOUT_MS) {
+        throw new Error(`Timed out waiting for progress state lock: ${lockFile}`);
+      }
+      try {
+        const lockStat = await stat(lockFile);
+        if (Date.now() - lockStat.mtimeMs >= LOCK_STALE_MS) {
+          await rm(lockFile, { force: true });
+          continue;
+        }
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException).code !== "ENOENT") throw statErr;
+        continue;
+      }
+      await delay(10);
+    }
+  }
+
+  try {
+    await handle.writeFile(`${process.pid}\n`, "utf8");
+    return await task();
+  } catch (err) {
+    await rm(lockFile, { force: true }).catch(() => undefined);
+    throw err;
+  } finally {
+    await handle.close().catch(() => undefined);
+    await rm(lockFile, { force: true }).catch(() => undefined);
+  }
+}
+
+function resolveStreamKey(root: string, options: LoadOptions): string {
+  return options.streamKey?.trim()
+    ? sanitizeId(options.streamKey, 160)
+    : workspaceKey(root, options.workspaceId, options.agentId);
+}
+
+/** Serialize a read-modify-append transaction for one progress stream. */
+export async function withStateLock<T>(
+  directory: string,
+  options: LoadOptions,
+  task: (loaded: Awaited<ReturnType<typeof loadState>>) => Promise<T>,
+): Promise<T> {
+  const root = await canonicalDirectory(directory);
+  const streamKey = resolveStreamKey(root, options);
+  const file = join(stateRootDir(), `${streamKey}.jsonl`);
+  return withFileLock(file, async () => task(await loadState(directory, options)));
+}
+
 export async function loadState(
   directory: string,
   options: LoadOptions = {},
 ): Promise<{ exists: boolean; root: string; streamKey: string; file: string; state: ReducedState }> {
   const root = await canonicalDirectory(directory);
-  const streamKey = options.streamKey?.trim()
-    ? sanitizeId(options.streamKey, 160)
-    : workspaceKey(root, options.workspaceId, options.agentId);
+  const streamKey = resolveStreamKey(root, options);
   const file = join(stateRootDir(), `${streamKey}.jsonl`);
   const { exists, events } = await readEvents(file);
   const state = reduceEvents(events, options.nowMs ?? Date.now(), options.staleMinutes ?? 20);

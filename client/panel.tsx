@@ -8,7 +8,7 @@ import { formatClock, formatDuration, formatRelativeTime } from "../shared/forma
 import { runElapsedMs, ticketElapsedMs, type Blocker, type Dashboard, type Question, type Ticket } from "../shared/model";
 import {
   buildProgressSegments,
-  countWorkingSteps,
+  findActiveStepIndex,
   formatStepDuration,
   liveTickIntervalMs,
   localizeItemLabel,
@@ -314,7 +314,7 @@ function DashboardBody({
   const run = dashboard.run!;
   const isFinished = Boolean(run.finishedAt);
   const displayItemLabel = localizeItemLabel(run.itemLabel, m.locale);
-  const workingSteps = useMemo(() => countWorkingSteps(dashboard.tickets), [dashboard.tickets]);
+  const activeStepIndex = useMemo(() => findActiveStepIndex(dashboard.tickets), [dashboard.tickets]);
   const totalElapsedMs = runElapsedMs(run, nowMs);
   const totalDurationText = formatDuration(totalElapsedMs, m.locale, true);
 
@@ -408,7 +408,7 @@ function DashboardBody({
             <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
               {m.percentDone(dashboard.progress.percent)}
             </Text>
-            {!isFinished && workingSteps > 0 ? (
+            {!isFinished && activeStepIndex !== null ? (
               <Text
                 style={{
                   color: isPaused ? colors.statusWarning : colors.foregroundMuted,
@@ -416,7 +416,10 @@ function DashboardBody({
                   fontWeight: "500",
                 }}
               >
-                · {isPaused ? m.pausedCount(workingSteps) : m.workingCount(workingSteps)}
+                ·{" "}
+                {isPaused
+                  ? m.activeStepPaused(activeStepIndex, displayItemLabel)
+                  : m.activeStepRunning(activeStepIndex, displayItemLabel)}
               </Text>
             ) : null}
           </View>

@@ -10,7 +10,7 @@
 
 | 维度 | 原版 `stevecastaneda/progress` | 本项目 `exposir/paseo-progress` |
 | --- | --- | --- |
-| **时间展示** | 强制 Agent 事前拍脑袋填 `estimateMinutes`，展示 `已做分钟 / 预计总分钟` | 展示**真实已用时长**：顶部实时跳秒显示总耗时，每步右侧在 `working` 时显示实时已用、`done` 时定格实际耗时、`blocked` 时暂停累计、`not_started` 留空 |
+| **时间展示** | 强制 Agent 事前拍脑袋填 `estimateMinutes`，展示 `已做分钟 / 预计总分钟` | 展示**真实已用时长**：顶部实时跳秒显示总耗时，每步右侧在 `working` 时显示实时已用、`done` 时定格实际耗时、`blocked` 时暂停累计；因切换焦点回退到 `not_started` 的步骤仍保留已累计耗时 |
 | **进度条计算** | 按猜出来的估时分钟数加权 | 按**步骤等权分段**（`完成步数 / 有效步数`），仅当训练/批处理等可量化任务主动上报 `--progress` 时做平滑占比 |
 | **“卡住”判定** | 只要超过 Agent 猜的估时（如 3 分钟）没更新就弹红框报“卡住”，频繁误报 | 取消按估时触发的逾期红框；仅对显式 `blocked`/手动 blocker 立刻提示，静默超时改用独立可配置阈值（默认 `20 分钟`，可在设置里调整或关闭） |
 | **空闲 / 打断计时** | Agent 被中途打断或等待用户输入时，计时器仍持续空转，容易跑出失真耗时或误报逾期 | 挂接 Paseo `agent.turn.before` / `agent.turn.after` / `agent.close.after` / `agent.archive.after` 生命周期钩子，回合结束/中断/关闭时**自动暂停计时**并切为「已暂停」，继续对话时自动恢复累计，彻底剔除空闲等待时长 |
@@ -20,6 +20,7 @@
 
 ## 核心功能
 
+- **单活跃步骤**：在 `progress_start` 时一次声明有序步骤；首步立即开始，其余步骤排队，`startNext` 无缝推进。切换焦点时前一步退回 `not_started`，但保留已累计耗时。
 - **真实耗时追踪**：每步记录 `workingSince` 与累计 `elapsedMs`，暂停/恢复不重复计时，完成后锁定真实总耗时。
 - **按 Workspace 隔离持久化**：以追加写 JSONL 存在 `~/.local/state/paseo-progress-v2/`（或 `$XDG_STATE_HOME/paseo-progress-v2/`），完全不污染业务 git 仓库。
 - **待拍板问题一键回复**：卡片展示选项与推荐项，点击选项或输入自定义说明后，记录答案并直接回发给提问的 Agent。
@@ -67,12 +68,16 @@ paseo plugin install /absolute/path/to/paseo-progress --id progress
 命令行独立调用示例：
 
 ```bash
-node server/cli.ts start "排查线上问题" --item-label Step
-node server/cli.ts ticket add "Step 01: 检索 SLS 日志" --status working --stage Fetch
-node server/cli.ts ticket update T01 --status done
-node server/cli.ts finish "已定位根因"
+node server/cli.ts start "排查线上问题" --item-label Step --step "检索 SLS 日志" --step "定位根因"
+node server/cli.ts ticket update T01 --status done --next
+node server/cli.ts ticket add "后续：验证修复" --status not_started
+node server/cli.ts ticket update T02 --status done --next
+node server/cli.ts ticket update T03 --status done
+node server/cli.ts finish "已定位根因并验证修复"
 node server/cli.ts show
 ```
+
+同一时间只允许一个步骤处于 `working`。已有活动步骤时，`progress_ticket_add` 以 `status: "working"` 添加的新步骤会排为 `not_started`；完成当前步骤时用 `progress_ticket_update` 的 `startNext: true`（CLI 为 `--next`）推进。
 
 环境变量中存在 `PASEO_WORKSPACE_ID` 时自动读写对应 Workspace 的独立状态文件；脱离 Paseo 单独运行时回退到按目录哈希隔离（`dir-<slug>-<hash>.jsonl`）。
 

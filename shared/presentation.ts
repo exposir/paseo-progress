@@ -40,12 +40,15 @@ export function buildProgressSegments(tickets: readonly Ticket[], isPaused: bool
   });
 }
 
-export function countWorkingSteps(tickets: readonly Ticket[]): number {
-  let count = 0;
+/** Return the 1-based visible index (among non-skipped steps) of the active working step, or null if none. */
+export function findActiveStepIndex(tickets: readonly Pick<Ticket, "status">[]): number | null {
+  let index = 0;
   for (const t of tickets) {
-    if (t.status === "working") count += 1;
+    if (t.status === "skipped") continue;
+    index += 1;
+    if (t.status === "working") return index;
   }
-  return count;
+  return null;
 }
 
 const ZH_DEFAULT_LABELS: Readonly<Record<string, string>> = {
@@ -87,7 +90,7 @@ export function formatStepDuration(
     if (safeMs <= 0) return "";
     return labels.took(dur);
   }
-  if (status === "blocked" && safeMs > 0) {
+  if ((status === "blocked" || status === "not_started") && safeMs > 0) {
     return labels.elapsed(dur);
   }
   return "";

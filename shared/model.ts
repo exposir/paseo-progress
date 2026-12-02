@@ -44,6 +44,7 @@ export const progressEventSchema = z.discriminatedUnion("type", [
     title: z.string().min(1),
     subtitle: z.string().optional(),
     itemLabel: z.string().optional(),
+    steps: z.array(z.string().min(1)).optional(),
     agentId: z.string().optional(),
   }),
   z.object({
@@ -87,6 +88,7 @@ export const progressEventSchema = z.discriminatedUnion("type", [
     progress: z.union([z.number().min(0).max(100), z.literal("")]).optional(),
     eta: z.string().optional(),
     detail: z.string().optional(),
+    startNext: z.boolean().optional(),
     agentId: z.string().optional(),
   }),
   z.object({
@@ -334,6 +336,15 @@ export function ticketElapsedMs(ticket: Pick<Ticket, "elapsedMs" | "workingSince
   return ticket.elapsedMs + delta;
 }
 
+/** First queued step in plan order. Earlier yielded steps stay part of the queue. */
+export function findNextStartableTicket<T extends Pick<Ticket, "id" | "status">>(
+  tickets: readonly T[],
+  excludeId?: string,
+): T | undefined {
+  const excluded = excludeId?.toLowerCase();
+  return tickets.find((ticket) => ticket.status === "not_started" && ticket.id.toLowerCase() !== excluded);
+}
+
 /** Real active duration of a run (pauses when agent is idle, freezes on finish). */
 export function runElapsedMs(run: Pick<RunState, "elapsedMs" | "activeSince">, nowMs: number): number {
   if (!run.activeSince) return run.elapsedMs;
@@ -351,6 +362,38 @@ function closeWorkingInterval(ticket: Ticket, at: string): void {
   const delta = Math.max(0, parseMs(at) - parseMs(ticket.workingSince));
   ticket.elapsedMs += delta;
   ticket.workingSince = undefined;
+}
+
+function wakePausedRun(run: RunState | null, tickets: Ticket[], at: string): void {
+  if (!run || run.finishedAt || run.activeSince) return;
+  run.activeSince = at;
+  run.pausedAt = undefined;
+  run.pausedReason = undefined;
+  for (const existing of tickets) {
+    if (existing.status === "working" && !existing.workingSince) {
+      existing.workingSince = at;
+      existing.updatedAt = at;
+    }
+  }
+}
+
+function yieldOtherWorking(tickets: Ticket[], exceptId: string, at: string): void {
+  for (const existing of tickets) {
+    if (existing.status !== "working" || existing.id === exceptId) continue;
+    closeWorkingInterval(existing, at);
+    existing.status = "not_started";
+    existing.updatedAt = at;
+    existing.history.push({ at, status: "not_started" });
+  }
+}
+
+function activateTicket(ticket: Ticket, at: string, run: RunState | null): void {
+  ticket.status = "working";
+  ticket.startedAt ??= at;
+  ticket.workingSince = run && !run.finishedAt && run.activeSince ? at : undefined;
+  ticket.completedAt = undefined;
+  ticket.updatedAt = at;
+  ticket.history.push({ at, status: "working" });
 }
 
 function summarizeRun(run: RunState, tickets: Ticket[], fallbackEndIso: string): RunHistorySummary {
@@ -391,6 +434,8 @@ export function reduceEvents(
   let deliverableSeq = 0;
   let activitySeq = 0;
   let blockerSeq = 0;
+  let monotonicEventMs = Number.NEGATIVE_INFINITY;
+  const seenEvents = new Set<string>();
 
   const trackSeq = (id: string, prefix: string, current: number): number => {
     const m = new RegExp(`^${prefix}(\\d+)$`, "i").exec(id);
@@ -398,19 +443,32 @@ export function reduceEvents(
   };
 
   for (const ev of events) {
-    updatedAt = ev.at;
+    const fingerprint = JSON.stringify(ev);
+    if (ev.type === "run.start") {
+      seenEvents.clear();
+    } else {
+      if (seenEvents.has(fingerprint)) continue;
+      seenEvents.add(fingerprint);
+    }
+    const parsedEventMs = parseMs(ev.at);
+    const eventMs = Math.max(monotonicEventMs, parsedEventMs);
+    const startsNewRun = ev.type === "run.start";
+    const effectiveAt = !startsNewRun && parsedEventMs < monotonicEventMs ? new Date(eventMs).toISOString() : ev.at;
+    monotonicEventMs = startsNewRun ? parsedEventMs : eventMs;
+    updatedAt = effectiveAt;
     switch (ev.type) {
       case "run.start": {
         if (run) {
-          previousRuns.unshift(summarizeRun(run, tickets, ev.at));
+          const previousRunEnd = new Date(Math.max(parsedEventMs, eventMs)).toISOString();
+          previousRuns.unshift(summarizeRun(run, tickets, previousRunEnd));
         }
         run = {
           title: ev.title,
           subtitle: ev.subtitle,
           itemLabel: ev.itemLabel?.trim() || "Step",
           agentId: ev.agentId,
-          startedAt: ev.at,
-          activeSince: ev.at,
+          startedAt: effectiveAt,
+          activeSince: effectiveAt,
           elapsedMs: 0,
         };
         ticker = null;
@@ -424,104 +482,130 @@ export function reduceEvents(
         deliverableSeq = 0;
         activitySeq = 0;
         blockerSeq = 0;
+        const initialSteps = (ev.steps ?? []).map((s) => s.trim()).filter(Boolean);
+        for (let i = 0; i < initialSteps.length; i++) {
+          ticketSeq += 1;
+          const id = `T${pad2(ticketSeq)}`;
+          const status: TicketStatus = i === 0 ? "working" : "not_started";
+          tickets.push({
+            id,
+            title: initialSteps[i],
+            status,
+            agentId: ev.agentId,
+            createdAt: effectiveAt,
+            startedAt: status === "working" ? effectiveAt : undefined,
+            workingSince: status === "working" ? effectiveAt : undefined,
+            elapsedMs: 0,
+            updatedAt: effectiveAt,
+            history: [{ at: effectiveAt, status }],
+          });
+        }
         break;
       }
       case "run.pause": {
         if (!run || run.finishedAt) break;
-        closeRunInterval(run, ev.at);
-        run.pausedAt = ev.at;
+        closeRunInterval(run, effectiveAt);
+        run.pausedAt = effectiveAt;
         run.pausedReason = ev.reason;
         for (const t of tickets) {
-          closeWorkingInterval(t, ev.at);
+          closeWorkingInterval(t, effectiveAt);
         }
         break;
       }
       case "run.resume": {
         if (!run || run.finishedAt) break;
-        if (!run.activeSince) run.activeSince = ev.at;
+        if (!run.activeSince) run.activeSince = effectiveAt;
         run.pausedAt = undefined;
         run.pausedReason = undefined;
         for (const t of tickets) {
           if (t.status === "working" && !t.workingSince) {
-            t.workingSince = ev.at;
+            t.workingSince = effectiveAt;
+            t.updatedAt = effectiveAt;
           }
         }
         break;
       }
       case "run.finish": {
         if (!run) break;
-        closeRunInterval(run, ev.at);
+        closeRunInterval(run, effectiveAt);
         run.pausedAt = undefined;
         run.pausedReason = undefined;
-        run.finishedAt = ev.at;
+        run.finishedAt = effectiveAt;
         run.outcome = ev.outcome;
         ticker = null;
         for (const t of tickets) {
-          closeWorkingInterval(t, ev.at);
+          closeWorkingInterval(t, effectiveAt);
           t.progress = undefined;
         }
         break;
       }
       case "ticket.add": {
-        if (run && !run.finishedAt && ev.status === "working" && !run.activeSince) {
-          run.activeSince = ev.at;
-          run.pausedAt = undefined;
-          run.pausedReason = undefined;
-          for (const existing of tickets) {
-            if (existing.status === "working" && !existing.workingSince) {
-              existing.workingSince = ev.at;
-            }
-          }
+        if (!run || run.finishedAt) break;
+        if (tickets.some((ticket) => ticket.id.toLowerCase() === ev.id.toLowerCase())) break;
+        if (ev.status === "working") {
+          wakePausedRun(run, tickets, effectiveAt);
         }
         ticketSeq = trackSeq(ev.id, "T", ticketSeq);
-        const isWorking = ev.status === "working";
-        const isDone = ev.status === "done" || ev.status === "skipped";
+        // Single active cursor invariant: a run never runs two steps simultaneously.
+        const hasActiveWorking = tickets.some((t) => t.status === "working");
+        const effectiveStatus: TicketStatus = ev.status === "working" && hasActiveWorking ? "not_started" : ev.status;
+        const isWorking = effectiveStatus === "working";
+        const isDone = effectiveStatus === "done" || effectiveStatus === "skipped";
         const ticket: Ticket = {
           id: ev.id,
           title: ev.title,
-          status: ev.status,
+          status: effectiveStatus,
           stage: ev.stage,
           note: ev.note,
           waitsFor: ev.waitsFor,
           source: ev.source,
           agentId: ev.agentId,
-          createdAt: ev.at,
-          startedAt: isWorking ? ev.at : undefined,
-          completedAt: isDone ? ev.at : undefined,
-          workingSince: isWorking ? ev.at : undefined,
+          createdAt: effectiveAt,
+          startedAt: isWorking ? effectiveAt : undefined,
+          completedAt: isDone ? effectiveAt : undefined,
+          workingSince: isWorking && run && !run.finishedAt && run.activeSince ? effectiveAt : undefined,
           elapsedMs: 0,
-          updatedAt: ev.at,
-          history: [{ at: ev.at, status: ev.status, stage: ev.stage, note: ev.note }],
+          updatedAt: effectiveAt,
+          history: [{ at: effectiveAt, status: effectiveStatus, stage: ev.stage, note: ev.note }],
         };
         tickets.push(ticket);
         break;
       }
       case "ticket.update": {
         const ticket = tickets.find((t) => t.id.toLowerCase() === ev.id.toLowerCase());
-        if (!ticket) break;
-        if (run && !run.finishedAt && !run.activeSince && (ev.status === "working" || ev.progress !== undefined)) {
-          run.activeSince = ev.at;
-          run.pausedAt = undefined;
-          run.pausedReason = undefined;
-          for (const existing of tickets) {
-            if (existing.status === "working" && !existing.workingSince) {
-              existing.workingSince = ev.at;
-            }
-          }
+        if (!ticket || !run || run.finishedAt) break;
+        const resultingStatus = ev.status ?? ticket.status;
+        const completesNow =
+          ev.status !== undefined &&
+          ev.status !== ticket.status &&
+          (resultingStatus === "done" || resultingStatus === "skipped");
+        const next =
+          ev.startNext &&
+          completesNow &&
+          !tickets.some((candidate) => candidate.status === "working" && candidate.id !== ticket.id)
+            ? findNextStartableTicket(tickets, ticket.id)
+            : undefined;
+        if (ev.status === "working" || ev.progress !== undefined || next) {
+          wakePausedRun(run, tickets, effectiveAt);
         }
         const prevStatus = ticket.status;
+        if (ev.status === "working") {
+          yieldOtherWorking(tickets, ticket.id, effectiveAt);
+        }
         if (ev.status !== undefined && ev.status !== prevStatus) {
           if (prevStatus === "working") {
-            closeWorkingInterval(ticket, ev.at);
+            closeWorkingInterval(ticket, effectiveAt);
           }
           ticket.status = ev.status;
           if (ev.status === "working") {
-            ticket.startedAt ??= ev.at;
-            ticket.workingSince = ev.at;
+            ticket.startedAt ??= effectiveAt;
+            ticket.workingSince = run && !run.finishedAt && run.activeSince ? effectiveAt : undefined;
             ticket.completedAt = undefined;
           } else if (ev.status === "done" || ev.status === "skipped") {
-            ticket.completedAt = ev.at;
+            ticket.completedAt = effectiveAt;
             ticket.progress = undefined;
+          } else {
+            ticket.completedAt = undefined;
           }
         }
         if (ev.stage !== undefined) ticket.stage = ev.stage === "" ? undefined : ev.stage;
@@ -533,7 +617,10 @@ export function reduceEvents(
 
         if (ev.progress !== undefined || ev.eta !== undefined || ev.detail !== undefined) {
           if (ticket.status !== "done" && ticket.status !== "skipped") {
-            const nextProg: TicketProgress = { ...(ticket.progress ?? { at: ev.at }), at: ev.at };
+            const nextProg: TicketProgress = {
+              ...(ticket.progress ?? { at: effectiveAt }),
+              at: effectiveAt,
+            };
             if (ev.progress !== undefined) nextProg.percent = ev.progress === "" ? undefined : ev.progress;
             if (ev.eta !== undefined) nextProg.eta = ev.eta === "" ? undefined : ev.eta;
             if (ev.detail !== undefined) nextProg.detail = ev.detail === "" ? undefined : ev.detail;
@@ -544,19 +631,27 @@ export function reduceEvents(
           }
         }
 
-        ticket.updatedAt = ev.at;
+        ticket.updatedAt = effectiveAt;
         if (ev.status !== undefined || ev.stage !== undefined || ev.note !== undefined) {
           ticket.history.push({
-            at: ev.at,
+            at: effectiveAt,
             status: ev.status,
             stage: ev.stage === "" ? undefined : ev.stage,
             note: ev.note === "" ? undefined : ev.note,
           });
         }
+
+        if (next) activateTicket(next, effectiveAt, run);
         break;
       }
       case "ticket.remove": {
+        if (!run || run.finishedAt) break;
+        const removed = tickets.find((ticket) => ticket.id.toLowerCase() === ev.id.toLowerCase());
         tickets = tickets.filter((t) => t.id.toLowerCase() !== ev.id.toLowerCase());
+        if (removed?.status === "working") {
+          const next = findNextStartableTicket(tickets);
+          if (next) activateTicket(next, effectiveAt, run);
+        }
         break;
       }
       case "question.ask": {
@@ -572,14 +667,14 @@ export function reduceEvents(
           files: ev.files ?? [],
           ticketId: ev.ticketId,
           agentId: ev.agentId,
-          askedAt: ev.at,
+          askedAt: effectiveAt,
         });
         break;
       }
       case "question.answer": {
         const q = questions.find((item) => item.id.toLowerCase() === ev.id.toLowerCase());
         if (!q) break;
-        q.answer = { choice: ev.choice, words: ev.words, at: ev.at };
+        q.answer = { choice: ev.choice, words: ev.words, at: effectiveAt };
         break;
       }
       case "question.update": {
@@ -603,7 +698,7 @@ export function reduceEvents(
           target: ev.target,
           ticketId: ev.ticketId,
           kind: ev.kind,
-          addedAt: ev.at,
+          addedAt: effectiveAt,
         });
         break;
       }
@@ -613,11 +708,15 @@ export function reduceEvents(
       }
       case "activity.add": {
         activitySeq = trackSeq(ev.id, "A", activitySeq);
+        const linkedTicket = ev.ticketId
+          ? tickets.find((ticket) => ticket.id.toLowerCase() === ev.ticketId!.toLowerCase())
+          : undefined;
+        if (linkedTicket) linkedTicket.updatedAt = effectiveAt;
         activities.unshift({
           id: ev.id,
           text: ev.text,
           ticketId: ev.ticketId,
-          at: ev.at,
+          at: effectiveAt,
         });
         break;
       }
@@ -626,12 +725,12 @@ export function reduceEvents(
         break;
       }
       case "ticker.set": {
-        ticker = ev.text.trim() ? { text: ev.text.trim(), since: ev.at, agentId: ev.agentId } : null;
+        ticker = ev.text.trim() ? { text: ev.text.trim(), since: effectiveAt, agentId: ev.agentId } : null;
         break;
       }
       case "blocker.set": {
         blockerSeq = trackSeq(ev.id, "S", blockerSeq);
-        manualBlockers.push({ id: ev.id, reason: ev.reason, ticketId: ev.ticketId, since: ev.at });
+        manualBlockers.push({ id: ev.id, reason: ev.reason, ticketId: ev.ticketId, since: effectiveAt });
         break;
       }
       case "blocker.clear": {

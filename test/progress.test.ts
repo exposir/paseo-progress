@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { formatDuration } from "../shared/format.ts";
+import { formatDuration, renderDashboardText } from "../shared/format.ts";
 import { reduceEvents, runElapsedMs, ticketElapsedMs, type ProgressEvent } from "../shared/model.ts";
 import {
   buildProgressSegments,
-  countWorkingSteps,
+  findActiveStepIndex,
   formatStepDuration,
   liveTickIntervalMs,
   localizeItemLabel,
@@ -25,9 +25,10 @@ import {
   runShow,
   runStart,
   runTicketAdd,
+  runTicketRemove,
   runTicketUpdate,
 } from "../server/engine.ts";
-import { listWorkspaceStreams, loadState, workspaceKey } from "../server/store.ts";
+import { listWorkspaceStreams, loadState, progressFilePath, readEvents, workspaceKey } from "../server/store.ts";
 import { ANTIGRAVITY_ASK_QUESTION_GUARD, appendProviderSystemPrompts } from "../server/tools.ts";
 
 test("real elapsed time accumulates across pause/resume and freezes on done", () => {
@@ -557,12 +558,13 @@ test("CLI isolates Paseo terminal sessions via PASEO_TERMINAL_ID separately from
   }
 });
 
-test("buildProgressSegments keeps indeterminate working steps unfilled so 0% done never renders as full green bars", () => {
+test("buildProgressSegments keeps indeterminate working step unfilled and single-cursor queues duplicate working adds", () => {
   const t0 = Date.parse("2026-12-01T10:00:00.000Z");
   const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
   const events: ProgressEvent[] = [
     { type: "run.start", at: iso(0), title: "0元订单调研" },
     { type: "ticket.add", at: iso(1), id: "T01", title: "精读 PRD", status: "working" },
+    // Duplicate working add while T01 is already active queues cleanly as not_started
     { type: "ticket.add", at: iso(2), id: "T02", title: "核实代码", status: "working" },
     { type: "ticket.add", at: iso(2), id: "T03", title: "输出评估", status: "not_started" },
   ];
@@ -570,18 +572,25 @@ test("buildProgressSegments keeps indeterminate working steps unfilled so 0% don
   const { dashboard } = reduceEvents(events, t0 + 43_000, 20);
   assert.equal(dashboard.progress.percent, 0);
   assert.equal(dashboard.progress.doneCount, 0);
-  assert.equal(countWorkingSteps(dashboard.tickets), 2);
+  assert.equal(findActiveStepIndex(dashboard.tickets), 1);
+  assert.equal(dashboard.tickets[0].status, "working");
+  assert.equal(dashboard.tickets[1].status, "not_started");
 
   const segments = buildProgressSegments(dashboard.tickets, false);
   assert.deepEqual(segments, [
     { id: "T01", index: 1, tone: "working", fillPercent: 0, indeterminate: true },
-    { id: "T02", index: 2, tone: "working", fillPercent: 0, indeterminate: true },
+    { id: "T02", index: 2, tone: "pending", fillPercent: 0, indeterminate: false },
     { id: "T03", index: 3, tone: "pending", fillPercent: 0, indeterminate: false },
   ]);
 
   const pausedSegments = buildProgressSegments(dashboard.tickets, true);
   assert.equal(pausedSegments[0].tone, "paused");
-  assert.equal(pausedSegments[1].tone, "paused");
+  assert.equal(pausedSegments[1].tone, "pending");
+  assert.equal(findActiveStepIndex([
+    { status: "skipped" },
+    { status: "done" },
+    { status: "working" },
+  ] as const), 2);
 });
 
 test("buildProgressSegments reflects explicit progress percent, blocked/done states, and filters skipped steps", () => {
@@ -641,6 +650,7 @@ test("formatStepDuration hides 0ms retroactive done steps and formats 0.1s preci
   assert.equal(formatStepDuration("blocked", 0, "zh-CN", zh), "");
   assert.equal(formatStepDuration("blocked", 15_300, "zh-CN", zh), "已用 15.3 秒");
   assert.equal(formatStepDuration("not_started", 0, "zh-CN", zh), "");
+  assert.equal(formatStepDuration("not_started", 15_300, "zh-CN", zh), "已用 15.3 秒");
 });
 
 test("liveTickIntervalMs uses 100ms while any active timer is under 60s and 1000ms once all exceed 60s", () => {
@@ -676,24 +686,76 @@ test("resolveWaitsForLabel maps internal ticket IDs to visible 1-based step labe
   assert.equal(resolveWaitsForLabel("等待人工审批", tickets, "步骤", "zh-CN"), "等待人工审批");
 });
 
-test("waking a paused run via ticket.add/update resumes existing working steps' clocks together", () => {
+test("waking a paused run via ticket.add/update resumes the active step clock while keeping single-cursor invariant", () => {
   const t0 = Date.parse("2026-12-01T10:00:00.000Z");
   const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
   const events: ProgressEvent[] = [
-    { type: "run.start", at: iso(0), title: "Parallel resume check" },
+    { type: "run.start", at: iso(0), title: "Single-cursor resume check" },
     { type: "ticket.add", at: iso(0), id: "T01", title: "Step 1", status: "working" },
     { type: "run.pause", at: iso(10), reason: "idle" },
-    // Wake the paused run by adding a second working step at t=40s
+    // Wake the paused run while adding T02: T01 resumes working, T02 queues cleanly as not_started
     { type: "ticket.add", at: iso(40), id: "T02", title: "Step 2", status: "working" },
   ];
 
-  // At t=55s: T01 worked 10s before pause + 15s after wake = 25s; T02 worked 15s.
+  // At t=55s: T01 worked 10s before pause + 15s after wake = 25s; T02 queued with 0s.
   const { dashboard } = reduceEvents(events, t0 + 55_000, 20);
   const s1 = dashboard.tickets.find((t) => t.id === "T01")!;
   const s2 = dashboard.tickets.find((t) => t.id === "T02")!;
+  assert.equal(s1.status, "working");
+  assert.equal(s2.status, "not_started");
   assert.equal(ticketElapsedMs(s1, t0 + 55_000), 25_000);
-  assert.equal(ticketElapsedMs(s2, t0 + 55_000), 15_000);
+  assert.equal(ticketElapsedMs(s2, t0 + 55_000), 0);
   assert.equal(runElapsedMs(dashboard.run!, t0 + 55_000), 25_000);
+});
+
+test("run.start with steps atomically starts T01 at t=0, startNext advances seamlessly, and focus switch yields previous step", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-cursor-"));
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = join(tmp, "state");
+  try {
+    let clock = Date.parse("2026-12-02T06:00:00.000Z");
+    const ctx = { cwd: tmp, workspaceId: "wks_cursor", now: () => new Date(clock) };
+
+    // 1. Atomic start with 3 steps via CLI flags
+    const started = await runCommandArgs(
+      ["start", "评估临时放开风险", "--step", "排查 Credits 与数萤门禁", "--step", "核对灰度开关", "--step", "输出评估清单"],
+      ctx,
+    );
+    assert.equal(started.ok, true);
+    assert.match(started.text, /T01 \(working\)/);
+    assert.match(started.text, /T02 \(not_started\)/);
+    assert.match(started.text, /T03 \(not_started\)/);
+
+    // 2. After 20s, finish T01 with --next -> T02 starts at the exact same timestamp (zero gap)
+    clock += 20_000;
+    const adv = await runCommandArgs(["ticket", "update", "T01", "--status", "done", "--next"], ctx);
+    assert.equal(adv.ok, true);
+    assert.match(adv.text, /started T02/);
+
+    // 3. Work 15s on T02, then switch focus directly to T03 -> T02 yields back to not_started with 15s preserved
+    clock += 15_000;
+    const sw = await runTicketUpdate(ctx, { id: "T03", status: "working" });
+    assert.equal(sw.ok, true);
+    assert.match(sw.text, /paused T02 -> not_started/);
+
+    // 4. After 10s on T03, verify state & timings
+    clock += 10_000;
+    const { state } = await loadState(tmp, { workspaceId: "wks_cursor", nowMs: clock });
+    const [t1, t2, t3] = state.dashboard.tickets;
+    assert.equal(t1.status, "done");
+    assert.equal(ticketElapsedMs(t1, clock), 20_000);
+    assert.equal(t2.status, "not_started");
+    assert.equal(ticketElapsedMs(t2, clock), 15_000);
+    assert.equal(t3.status, "working");
+    assert.equal(ticketElapsedMs(t3, clock), 10_000);
+    assert.equal(findActiveStepIndex(state.dashboard.tickets), 3);
+    // Total step elapsed equals exact run elapsed (45s, zero gap, zero double-counting)
+    assert.equal(runElapsedMs(state.dashboard.run!, clock), 45_000);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
 });
 
 test("appendProviderSystemPrompts guards antigravity interactive sessions against ask_question without affecting other providers", () => {
@@ -725,4 +787,419 @@ test("appendProviderSystemPrompts guards antigravity interactive sessions agains
     appendProviderSystemPrompts({ provider: "codex", purpose: "interactive", appendSystemPrompt: ["keep"] }),
     ["keep"],
   );
+});
+
+test("runShow renders preserved elapsed time for a yielded not_started step", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const { dashboard } = reduceEvents(
+    [
+      { type: "run.start", at: iso(0), title: "Single cursor", steps: ["First", "Second"] },
+      { type: "ticket.update", at: iso(10), id: "T02", status: "working" },
+    ],
+    t0 + 20_000,
+    20,
+  );
+
+  const text = renderDashboardText(dashboard, "/tmp/repo", "work_around", t0 + 20_000);
+  assert.match(text, /T01\s+not_started\s+10\.0s\s+First/);
+  assert.match(text, /T02\s+working\s+10\.0s\s+Second/);
+});
+
+test("duplicate ticket.add events are idempotent and do not wake a paused run", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Duplicate add", steps: ["Active"] },
+    { type: "run.pause", at: iso(10), reason: "idle" },
+    { type: "ticket.add", at: iso(20), id: "T02", title: "Queued", status: "working" },
+    { type: "ticket.add", at: iso(20), id: "T02", title: "Queued duplicate", status: "working" },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 30_000, 20);
+  assert.equal(dashboard.tickets.length, 2);
+  assert.deepEqual(
+    dashboard.tickets.map((t) => [t.id, t.title, t.status]),
+    [
+      ["T01", "Active", "working"],
+      ["T02", "Queued", "not_started"],
+    ],
+  );
+  assert.equal(dashboard.run?.activeSince, iso(20));
+});
+
+test("replayed ticket.update events cannot advance a second cursor later", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const firstUpdate: ProgressEvent = { type: "ticket.update", at: iso(10), id: "T01", status: "done", startNext: true };
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Replay", steps: ["One", "Two", "Three"] },
+    firstUpdate,
+    { type: "ticket.update", at: iso(20), id: "T02", status: "done" },
+    firstUpdate,
+    { ...firstUpdate, at: iso(30) },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 40_000, 20);
+  assert.deepEqual(
+    dashboard.tickets.map((ticket) => [ticket.id, ticket.status]),
+    [
+      ["T01", "done"],
+      ["T02", "done"],
+      ["T03", "not_started"],
+    ],
+  );
+});
+
+test("event deduplication is scoped per run so identical events in a new run still apply", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const doneUpdate: ProgressEvent = { type: "ticket.update", at: iso(10), id: "T01", status: "done" };
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "First", steps: ["One"] },
+    doneUpdate,
+    { type: "run.start", at: iso(20), title: "Second", steps: ["One"] },
+    doneUpdate,
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 30_000, 20);
+  assert.equal(dashboard.run?.title, "Second");
+  assert.equal(dashboard.tickets[0].status, "done");
+  assert.equal(dashboard.tickets[0].completedAt, iso(20));
+});
+
+test("startNext does not advance a second cursor when an already finished step is updated without a transition", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-next-existing-"));
+  const stateDir = join(tmp, "state");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-02T08:00:00.000Z");
+    const ctx = { cwd: join(tmp, "repo"), workspaceId: "wks_next_existing", now: () => new Date(clock) };
+    await runStart(ctx, { title: "Advance existing", steps: ["One", "Two", "Three"] });
+    await runTicketUpdate(ctx, { id: "T01", status: "done", startNext: true });
+    await runTicketUpdate(ctx, { id: "T02", status: "done" });
+    clock += 1_000;
+
+    const result = await runTicketUpdate(ctx, { id: "t01", startNext: true });
+    assert.equal(result.ok, true);
+    assert.doesNotMatch(result.text, /started T03/);
+
+    const { state } = await loadState(ctx.cwd, { workspaceId: ctx.workspaceId, nowMs: clock });
+    assert.equal(state.dashboard.tickets.find((t) => t.id === "T03")?.status, "not_started");
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("startNext skips blocked, done, and skipped steps and resumes a paused run in one transition", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Skip terminal steps", steps: ["One", "Blocked", "Done", "Target"] },
+    { type: "ticket.update", at: iso(5), id: "T02", status: "blocked" },
+    { type: "ticket.update", at: iso(6), id: "T03", status: "done" },
+    { type: "run.pause", at: iso(7), reason: "idle" },
+    { type: "ticket.update", at: iso(20), id: "T01", status: "done", startNext: true },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 30_000, 20);
+  assert.equal(dashboard.tickets.find((t) => t.id === "T04")?.status, "working");
+  assert.equal(dashboard.tickets.find((t) => t.id === "T04")?.workingSince, iso(20));
+  assert.equal(dashboard.run?.activeSince, iso(20));
+});
+
+test("re-updating an already working step does not restart its clock", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Idempotent working", steps: ["One"] },
+    { type: "ticket.update", at: iso(10), id: "T01", status: "working" },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 20_000, 20);
+  assert.equal(ticketElapsedMs(dashboard.tickets[0], t0 + 20_000), 20_000);
+  assert.equal(runElapsedMs(dashboard.run!, t0 + 20_000), 20_000);
+});
+
+test("re-updating the active step while paused resumes it without restarting its elapsed time", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Paused working idempotency", steps: ["One"] },
+    { type: "run.pause", at: iso(10), reason: "idle" },
+    { type: "ticket.update", at: iso(40), id: "T01", status: "working" },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 55_000, 20);
+  assert.equal(ticketElapsedMs(dashboard.tickets[0], t0 + 55_000), 25_000);
+  assert.equal(runElapsedMs(dashboard.run!, t0 + 55_000), 25_000);
+});
+
+test("ticket.remove of the active step promotes the next queued step", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-remove-active-"));
+  const stateDir = join(tmp, "state");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-02T08:00:00.000Z");
+    const ctx = { cwd: join(tmp, "repo"), workspaceId: "wks_remove_active", now: () => new Date(clock) };
+    await runStart(ctx, { title: "Remove active", steps: ["One", "Two"] });
+    clock += 10_000;
+
+    const removed = await runTicketRemove(ctx, "t01");
+    assert.equal(removed.ok, true);
+    assert.match(removed.text, /T02/);
+
+    clock += 10_000;
+    const { state } = await loadState(ctx.cwd, { workspaceId: ctx.workspaceId, nowMs: clock });
+    assert.equal(state.dashboard.tickets.some((ticket) => ticket.id === "T01"), false);
+    assert.equal(state.dashboard.tickets[0]?.id, "T02");
+    assert.equal(state.dashboard.tickets[0]?.status, "working");
+    assert.equal(ticketElapsedMs(state.dashboard.tickets[0], clock), 10_000);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("concurrent ticket adds are serialized and receive unique IDs", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-concurrent-"));
+  const stateDir = join(tmp, "state");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    const ctx = { cwd: join(tmp, "repo"), workspaceId: "wks_concurrent", now: () => new Date("2026-12-02T08:00:00.000Z") };
+    await runStart(ctx, { title: "Concurrent adds", steps: ["Active"] });
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, index) => runTicketAdd(ctx, { title: `Queued ${index}`, status: "not_started" })),
+    );
+
+    assert.ok(results.every((result) => result.ok));
+    const ids = results.map((result) => /Added (T\d+)/.exec(result.text)?.[1]).filter(Boolean);
+    assert.equal(new Set(ids).size, 8);
+
+    const { state } = await loadState(ctx.cwd, { workspaceId: ctx.workspaceId, nowMs: Date.parse("2026-12-02T08:00:00.000Z") });
+    assert.equal(state.dashboard.tickets.length, 9);
+    assert.equal(new Set(state.dashboard.tickets.map((ticket) => ticket.id)).size, 9);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("concurrent CLI processes share the same lock and receive unique step IDs", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-concurrent-cli-"));
+  const stateDir = join(tmp, "state");
+  const workDir = join(tmp, "repo");
+  const cliEntry = resolve(import.meta.dirname, "..", "server", "cli.ts");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  await mkdir(workDir, { recursive: true });
+
+  const runCli = (args: string[]) =>
+    new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveRun, rejectRun) => {
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        XDG_STATE_HOME: stateDir,
+        PASEO_WORKSPACE_ID: "wks_concurrent_cli",
+      };
+      delete env.PASEO_AGENT_ID;
+      delete env.PASEO_TERMINAL_ID;
+      const child = spawn(process.execPath, [cliEntry, ...args], {
+        cwd: workDir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.once("error", rejectRun);
+      child.once("close", (status) => resolveRun({ status, stdout, stderr }));
+    });
+
+  try {
+    const started = await runCli(["start", "Concurrent CLI adds", "--step", "Active"]);
+    assert.equal(started.status, 0, started.stderr);
+    const added = await Promise.all(
+      Array.from({ length: 8 }, (_, index) => runCli(["ticket", "add", `Queued ${index}`])),
+    );
+    for (const result of added) assert.equal(result.status, 0, result.stderr);
+
+    const ids = added.map((result) => /Added (T\d+)/.exec(result.stdout)?.[1]).filter(Boolean);
+    assert.equal(new Set(ids).size, 8);
+    process.env.XDG_STATE_HOME = stateDir;
+    const { state } = await loadState(workDir, {
+      workspaceId: "wks_concurrent_cli",
+      nowMs: Date.parse("2026-12-02T08:00:00.000Z"),
+    });
+    assert.equal(state.dashboard.tickets.length, 9);
+    assert.equal(new Set(state.dashboard.tickets.map((ticket) => ticket.id)).size, 9);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("out-of-order timestamps are clamped monotonically so timers cannot count backwards", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Clock skew", steps: ["One"] },
+    { type: "run.pause", at: iso(10), reason: "idle" },
+    { type: "run.resume", at: iso(5) },
+  ];
+
+  const { dashboard } = reduceEvents(events, t0 + 20_000, 20);
+  assert.equal(runElapsedMs(dashboard.run!, t0 + 20_000), 20_000);
+  assert.equal(ticketElapsedMs(dashboard.tickets[0], t0 + 20_000), 20_000);
+  assert.equal(dashboard.updatedAt, iso(10));
+});
+
+test("legacy JSONL without steps, status, or new fields still reduces compatibly", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-legacy-jsonl-"));
+  const stateDir = join(tmp, "state");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    const workDir = join(tmp, "repo");
+    const { file } = await progressFilePath(workDir, "wks_legacy_jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+    const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+    await writeFile(
+      file,
+      [
+        JSON.stringify({ type: "run.start", at: iso(0), title: "Legacy run", itemLabel: "Step", estimateMinutes: 5 }),
+        JSON.stringify({ type: "ticket.add", at: iso(0), id: "T01", title: "Legacy no status", estimateMinutes: 5 }),
+        JSON.stringify({ type: "ticket.add", at: iso(0), id: "T02", title: "Legacy working", status: "working" }),
+        JSON.stringify({ type: "ticket.add", at: iso(0), id: "T03", title: "Legacy parallel", status: "working" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const { events } = await readEvents(file);
+    assert.equal(events.length, 4);
+    const { dashboard } = reduceEvents(events, t0 + 5_000, 20);
+    assert.equal(dashboard.run?.title, "Legacy run");
+    assert.deepEqual(
+      dashboard.tickets.map((ticket) => [ticket.id, ticket.status]),
+      [
+        ["T01", "not_started"],
+        ["T02", "working"],
+        ["T03", "not_started"],
+      ],
+    );
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("run.resume resets stale-clock attention after a long paused interval", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Resume stale", steps: ["One"] },
+    { type: "run.pause", at: iso(10), reason: "idle" },
+    { type: "run.resume", at: iso(1_300) },
+  ];
+
+  const resumed = reduceEvents(events, t0 + 1_310_000, 20);
+  assert.equal(resumed.dashboard.blockers.length, 0);
+  assert.equal(resumed.dashboard.tickets[0].updatedAt, iso(1_300));
+});
+
+test("ticket-linked activity resets the working stale clock", () => {
+  const t0 = Date.parse("2026-12-02T08:00:00.000Z");
+  const iso = (sec: number) => new Date(t0 + sec * 1000).toISOString();
+  const events: ProgressEvent[] = [
+    { type: "run.start", at: iso(0), title: "Activity heartbeat", steps: ["One"] },
+    { type: "activity.add", at: iso(1_300), id: "A1", text: "Still running", ticketId: "T01" },
+  ];
+
+  const dashboard = reduceEvents(events, t0 + 1_310_000, 20).dashboard;
+  assert.equal(dashboard.blockers.length, 0);
+  assert.equal(dashboard.tickets[0].updatedAt, iso(1_300));
+});
+
+test("ticket add supports omitted status and done, and empty inputs fail without corrupting state", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-add-boundaries-"));
+  const stateDir = join(tmp, "state");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-02T08:00:00.000Z");
+    const ctx = { cwd: join(tmp, "repo"), workspaceId: "wks_add_boundaries", now: () => new Date(clock) };
+    assert.equal((await runStart(ctx, { title: "   " })).ok, false);
+    await runStart(ctx, { title: "Boundaries" });
+    assert.equal((await runTicketAdd(ctx, { title: "   " })).ok, false);
+
+    const done = await runTicketAdd(ctx, { title: "Done immediately", status: "done" });
+    const pending = await runTicketAdd(ctx, { title: "No status" });
+    assert.equal(done.ok, true);
+    assert.equal(pending.ok, true);
+
+    clock += 1_000;
+    assert.equal((await runTicketUpdate(ctx, { id: "T02", status: "done" })).ok, true);
+    assert.equal((await runFinish(ctx, { outcome: "All done" })).ok, true);
+    assert.equal((await runTicketAdd(ctx, { title: "After finish", status: "working" })).ok, false);
+
+    const { state } = await loadState(ctx.cwd, { workspaceId: ctx.workspaceId, nowMs: clock });
+    assert.deepEqual(
+      state.dashboard.tickets.map((ticket) => [ticket.id, ticket.status]),
+      [
+        ["T01", "done"],
+        ["T02", "done"],
+      ],
+    );
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("blank question answers are rejected instead of returning success for an ignored JSONL line", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-blank-answer-"));
+  const stateDir = join(tmp, "state");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-02T08:00:00.000Z");
+    const ctx = { cwd: join(tmp, "repo"), workspaceId: "wks_blank_answer", now: () => new Date(clock) };
+    await runStart(ctx, { title: "Blank answer", steps: ["One"] });
+    const asked = await runQuestionAsk(ctx, {
+      title: "Question",
+      question: "Choose",
+      options: [{ letter: "A", label: "A" }],
+      recommend: "A",
+    });
+    assert.equal(asked.ok, true);
+
+    const answer = await runQuestionAnswer(ctx, { id: "Q1", choice: "   " });
+    assert.equal(answer.ok, false);
+    const { state } = await loadState(ctx.cwd, { workspaceId: ctx.workspaceId, nowMs: clock });
+    assert.equal(state.dashboard.questions.open.length, 1);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

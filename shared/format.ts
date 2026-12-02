@@ -1,3 +1,5 @@
+import { ticketElapsedMs } from "./model.ts";
+
 export type Locale = "zh-CN" | "en";
 
 export function formatDuration(ms: number, locale: Locale = "zh-CN", showSeconds = false): string {
@@ -108,8 +110,8 @@ export function renderDashboardText(
   if (dashboard.tickets.length > 0) {
     lines.push("", `${run.itemLabel}s:`);
     for (const t of dashboard.tickets) {
-      const liveMs = t.elapsedMs + (t.workingSince ? Math.max(0, nowMs - Date.parse(t.workingSince)) : 0);
-      const timeStr = t.status === "not_started" ? "-" : formatDuration(liveMs, "en", true);
+      const liveMs = ticketElapsedMs(t, nowMs);
+      const timeStr = t.status === "not_started" && liveMs <= 0 ? "-" : formatDuration(liveMs, "en", true);
       const extra: string[] = [];
       if (t.stage) extra.push(`stage=${t.stage}`);
       if (t.waitsFor) extra.push(`waits=${t.waitsFor}`);

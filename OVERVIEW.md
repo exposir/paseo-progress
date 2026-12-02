@@ -10,7 +10,7 @@ Open the **Progress** tab in a workspace's Explorer drawer or press `Cmd+K` / `C
 
 ## Capabilities and data access
 
-- **Real elapsed time**: Tracks wall-clock run duration and accumulated working time per step (pausing cleanly when blocked and freezing when done). Legacy `estimateMinutes` arguments are accepted as optional for compatibility and ignored.
+- **Single active step and real elapsed time**: Declares an ordered plan up front, runs one step at a time, advances with `startNext`, and tracks wall-clock working time per step (pausing cleanly when blocked and freezing when done). Legacy `estimateMinutes` arguments are accepted as optional for compatibility and ignored.
 - **Honest inactivity alerts**: Flags explicit `blocked` items and manual blockers immediately, and optionally flags working steps only after a configurable inactivity threshold (default 20 minutes, configurable or disabled in Settings).
 - **Decision questions**: Displays agent questions with recommended options and sends your selected choice or custom reply directly back to the asking agent.
 - **Deliverables, activity, and run history**: Lists recorded artifacts, milestone notes, and previous completed runs in the same panel.

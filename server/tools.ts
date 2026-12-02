@@ -62,11 +62,15 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
       name: "progress_start",
       title: "Progress: Start run",
       description:
-        "Start a new progress run for this workspace. Immediately add planned steps right after start (first step working, remaining not_started) before doing the work so real elapsed durations are recorded accurately.",
+        "Start a new progress run and declare its ordered steps up front via `steps` (Step 1 starts immediately as working; remaining steps queue as not_started). Group work executed together in the same turn/batch into a single step—only one step runs at a time.",
       input: z.object({
         title: z.string().min(1),
         subtitle: z.string().optional(),
         itemLabel: z.string().optional().describe('Label for items, e.g. "Step" or "Ticket" (default "Step")'),
+        steps: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Ordered step titles to initialize immediately (first starts working at t=0, rest queued as not_started)."),
       }),
       execute: async (input, ctx) => toResult(await runStart(execCtx(ctx, config), input)),
     }),
@@ -74,7 +78,7 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
       name: "progress_ticket_add",
       title: "Progress: Add step",
       description:
-        "Add a step/ticket to the active run before starting its work (avoid adding steps retroactively as done, which records 0s). Only mark multiple steps as working at the same time when genuinely executing them in parallel. estimateMinutes is optional and ignored.",
+        "Add a newly discovered step to an active run (prefer passing `steps` to `progress_start` up front). Only one step runs at a time: if another step is already working, newly added steps queue as not_started—combine work performed together into the active step instead of splitting it.",
       input: z.object({
         title: z.string().min(1),
         estimateMinutes: z.number().int().optional().describe("Optional compatibility field; ignored (real elapsed time is tracked instead)"),
@@ -89,7 +93,8 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
     defineAgentTool({
       name: "progress_ticket_update",
       title: "Progress: Update step",
-      description: "Update a step's status, stage, note, or self-reported job progress (for measurable jobs like training runs).",
+      description:
+        "Update a step's status, stage, title, note, or self-reported job progress. When marking a step done/skipped, set `startNext: true` to start the next queued step in the same call. Switching `working` to another step pauses the previous active step back to not_started while preserving its elapsed time.",
       input: z.object({
         id: z.string().min(1).describe("Step ID like T01"),
         status: ticketStatusSchema.optional(),
@@ -102,6 +107,7 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
         progress: z.union([z.number(), z.string()]).optional(),
         eta: z.string().optional(),
         detail: z.string().optional(),
+        startNext: z.boolean().optional().describe("When status is done/skipped, immediately start the next not_started step."),
       }),
       execute: async (input, ctx) => toResult(await runTicketUpdate(execCtx(ctx, config), input)),
     }),
@@ -166,7 +172,8 @@ export function buildProgressTools(config: RuntimeConfigReader): AgentToolDefini
     defineAgentTool({
       name: "progress_finish",
       title: "Progress: Finish run",
-      description: "Close the active progress run with a one-line outcome once every step is done or skipped.",
+      description:
+        "Close the active progress run with a one-line outcome once every step is done or skipped, every question is answered, and every manual blocker is cleared.",
       input: z.object({
         outcome: z.string().min(1),
       }),

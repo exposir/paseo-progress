@@ -10,7 +10,7 @@ A lightweight Paseo workspace progress dashboard built around **real elapsed tim
 
 | Area | Upstream `stevecastaneda/progress` | `exposir/paseo-progress` |
 | --- | --- | --- |
-| **Time display** | Requires agents to guess `estimateMinutes` up front and displays `doneMin / totalMin` | Measures **real wall-clock time**: live ticking elapsed time for the active run and accumulated working duration per step (`working` live, `done` frozen, `blocked` paused, `not_started` blank) |
+| **Time display** | Requires agents to guess `estimateMinutes` up front and displays `doneMin / totalMin` | Measures **real wall-clock time**: live ticking elapsed time for the active run and accumulated working duration per step (`working` live, `done` frozen, `blocked` paused, and a yielded `not_started` step keeps its accumulated time) |
 | **Progress bar** | Weighted by guessed minute estimates | Equal-weight step segments (`done / active`), plus smooth partial fill only when a real measurable job reports `--progress` |
 | **"Stuck" alerts** | Flags a working step as red "Stuck" the moment it passes its guessed estimate (e.g., 3 minutes) | Never alarms on guessed time; flags explicit `blocked` / manual blockers immediately, and optionally flags real inactivity only after a configurable threshold (default `20m`, can be turned off) |
 | **Idle / interrupt handling** | Clock keeps running or triggers overdue alerts after an agent is interrupted or pauses for user input | Hooks `agent.turn.before`, `agent.turn.after`, `agent.close.after`, and `agent.archive.after` to **auto-pause** run and step timers whenever the agent stops, and auto-resume when it continues (excluding idle wait time) |
@@ -20,7 +20,8 @@ A lightweight Paseo workspace progress dashboard built around **real elapsed tim
 
 ## Features
 
-- **Real elapsed timers**: Tracks `workingSince` and accumulated `elapsedMs` per step; pauses cleanly when `blocked`, resumes without double-counting, and freezes once `done`.
+- **Single active step**: Declare the ordered plan at `progress_start`; Step 1 starts immediately, later steps queue, and `startNext` advances with no timer gap. Switching focus yields the previous step back to `not_started` without losing its elapsed time.
+- **Real elapsed timers**: Tracks `workingSince` and accumulated `elapsedMs` per step; pauses cleanly when blocked or idle, resumes without double-counting, and freezes once done.
 - **Workspace-isolated storage**: Append-only JSONL logs under `~/.local/state/paseo-progress-v2/` (or `$XDG_STATE_HOME/paseo-progress-v2/`), outside your git repositories.
 - **Interactive decision questions**: Agents post structured options with a recommendation; clicking an option or typing a custom reply records the answer and sends it straight back to the asking agent.
 - **Composer pill**: Shows open questions, blockers, or active step/elapsed summary above the composer; clicking opens the Explorer Progress panel.
@@ -67,12 +68,16 @@ When an agent session opens in Paseo, the plugin automatically attaches all 11 s
 Standalone CLI usage (when running outside MCP tools):
 
 ```bash
-node server/cli.ts start "Investigate issue" --item-label Step
-node server/cli.ts ticket add "Step 01: Inspect logs" --status working --stage Fetch
-node server/cli.ts ticket update T01 --status done
-node server/cli.ts finish "Root cause confirmed"
+node server/cli.ts start "Investigate issue" --item-label Step --step "Inspect logs" --step "Root cause"
+node server/cli.ts ticket update T01 --status done --next
+node server/cli.ts ticket add "Follow-up: Verify fix" --status not_started
+node server/cli.ts ticket update T02 --status done --next
+node server/cli.ts ticket update T03 --status done
+node server/cli.ts finish "Root cause confirmed and fix verified"
 node server/cli.ts show
 ```
+
+Only one step runs at a time. `progress_ticket_add` with `status: "working"` queues as `not_started` while another step is active; use `progress_ticket_update` with `startNext: true` (CLI `--next`) when completing a step.
 
 When `PASEO_WORKSPACE_ID` is set, CLI commands automatically target that workspace's isolated log; otherwise they fall back to a directory-hashed file (`dir-<slug>-<hash>.jsonl`).
 
