@@ -1,9 +1,18 @@
+export interface AutoOpenWorkspaceSnapshot {
+  readonly id: string;
+  readonly background?: boolean;
+  readonly internal?: boolean;
+  readonly archivingAt?: string | null;
+  readonly createdAt?: string | null;
+}
+
 export interface AutoOpenAgentSnapshot {
   readonly id: string;
   readonly workspaceId?: string | null;
   readonly background?: boolean;
   readonly parentAgentId?: string | null;
   readonly archivedAt?: string | null;
+  readonly createdAt?: string | null;
 }
 
 export interface AutoOpenTabSnapshot {
@@ -21,6 +30,7 @@ export interface AutoOpenSeedInput {
 const DRAFT_PANEL_ID = "paseo/draft";
 const AGENT_PANEL_ID = "paseo/agent";
 const NEW_TAB_PANEL_ID = "paseo/new_tab";
+const CLOCK_SKEW_GRACE_MS = 10_000;
 
 function extractTabAgentId(tab: AutoOpenTabSnapshot): string | null {
   return typeof tab.params.agentId === "string" && tab.params.agentId.length > 0
@@ -32,18 +42,33 @@ function isForegroundAgent(agent: AutoOpenAgentSnapshot): boolean {
   return !agent.background && !agent.parentAgentId && !agent.archivedAt;
 }
 
+function isForegroundWorkspace(workspace: AutoOpenWorkspaceSnapshot): boolean {
+  return !workspace.background && !workspace.internal && !workspace.archivingAt;
+}
+
+function isPredatingStart(createdAt: string | null | undefined, startedAtMs: number): boolean {
+  if (!createdAt) return false;
+  const parsed = Date.parse(createdAt);
+  if (!Number.isFinite(parsed)) return false;
+  return parsed < startedAtMs - CLOCK_SKEW_GRACE_MS;
+}
+
 export interface AutoOpenTracker {
   isSeeded(): boolean;
   isEnabled(): boolean;
   setEnabled(enabled: boolean): void;
   seed(input: AutoOpenSeedInput): void;
-  onWorkspaceUpsert(workspaceId: string, currentTabs?: readonly AutoOpenTabSnapshot[]): boolean;
+  onWorkspaceUpsert(
+    workspace: string | AutoOpenWorkspaceSnapshot,
+    currentTabs?: readonly AutoOpenTabSnapshot[],
+  ): boolean;
   onWorkspaceTabsChanged(workspaceId: string, currentTabs: readonly AutoOpenTabSnapshot[]): boolean;
   onAgentUpsert(agent: AutoOpenAgentSnapshot): boolean;
 }
 
-export function createAutoOpenTracker(initial?: { enabled?: boolean }): AutoOpenTracker {
+export function createAutoOpenTracker(initial?: { enabled?: boolean; startedAtMs?: number }): AutoOpenTracker {
   let enabled = initial?.enabled ?? true;
+  const startedAtMs = initial?.startedAtMs ?? Date.now();
   let seeded = false;
 
   const seenWorkspaces = new Set<string>();
@@ -118,12 +143,20 @@ export function createAutoOpenTracker(initial?: { enabled?: boolean }): AutoOpen
       seeded = true;
     },
 
-    onWorkspaceUpsert(workspaceId: string, currentTabs?: readonly AutoOpenTabSnapshot[]): boolean {
-      if (!seeded || !workspaceId) return false;
-      if (seenWorkspaces.has(workspaceId)) return false;
-      seenWorkspaces.add(workspaceId);
+    onWorkspaceUpsert(
+      workspaceInput: string | AutoOpenWorkspaceSnapshot,
+      currentTabs?: readonly AutoOpenTabSnapshot[],
+    ): boolean {
+      const workspace: AutoOpenWorkspaceSnapshot =
+        typeof workspaceInput === "string" ? { id: workspaceInput } : workspaceInput;
+      if (!seeded || !workspace.id) return false;
+      if (seenWorkspaces.has(workspace.id)) return false;
+      seenWorkspaces.add(workspace.id);
       if (currentTabs) {
-        recordBaselineTabs(workspaceId, currentTabs);
+        recordBaselineTabs(workspace.id, currentTabs);
+      }
+      if (!isForegroundWorkspace(workspace) || isPredatingStart(workspace.createdAt, startedAtMs)) {
+        return false;
       }
       return enabled;
     },
@@ -179,7 +212,7 @@ export function createAutoOpenTracker(initial?: { enabled?: boolean }): AutoOpen
       if (!seeded || !agent.id) return false;
       if (seenAgents.has(agent.id)) return false;
 
-      if (!agent.workspaceId || !isForegroundAgent(agent)) {
+      if (!agent.workspaceId || !isForegroundAgent(agent) || isPredatingStart(agent.createdAt, startedAtMs)) {
         seenAgents.add(agent.id);
         return false;
       }

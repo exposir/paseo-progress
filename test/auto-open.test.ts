@@ -169,3 +169,40 @@ test("auto-open respects enabled switch without retroactively firing for session
   assert.equal(tracker.onAgentUpsert({ id: "agt-while-off", workspaceId: "ws-1" }), false);
   assert.equal(tracker.onAgentUpsert({ id: "agt-after-on", workspaceId: "ws-1" }), true);
 });
+
+test("auto-open ignores background/internal/archiving workspaces and unseeded items predating startup", () => {
+  const startedAtMs = Date.parse("2026-12-10T03:30:00.000Z");
+  const tracker = createAutoOpenTracker({ startedAtMs });
+  tracker.seed({ workspaceIds: [], agents: [] });
+
+  assert.equal(
+    tracker.onWorkspaceUpsert({ id: "ws-bg", background: true, createdAt: "2026-12-10T03:31:00.000Z" }),
+    false,
+  );
+  assert.equal(
+    tracker.onWorkspaceUpsert({ id: "ws-internal", internal: true, createdAt: "2026-12-10T03:31:00.000Z" }),
+    false,
+  );
+  assert.equal(
+    tracker.onWorkspaceUpsert({
+      id: "ws-archiving",
+      archivingAt: "2026-12-10T03:31:00.000Z",
+      createdAt: "2026-12-10T03:31:00.000Z",
+    }),
+    false,
+  );
+  assert.equal(
+    tracker.onWorkspaceUpsert({ id: "ws-old-page2", createdAt: "2026-12-09T01:00:00.000Z" }),
+    false,
+  );
+  assert.equal(
+    tracker.onAgentUpsert({ id: "agt-old-page2", workspaceId: "ws-old-page2", createdAt: "2026-12-09T01:00:00.000Z" }),
+    false,
+  );
+
+  // Fresh workspace created after startup triggers auto-open.
+  assert.equal(
+    tracker.onWorkspaceUpsert({ id: "ws-fresh", createdAt: "2026-12-10T03:30:05.000Z" }),
+    true,
+  );
+});

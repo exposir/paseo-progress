@@ -8,16 +8,20 @@ import {
   createAutoOpenTracker,
   type AutoOpenAgentSnapshot,
   type AutoOpenTabSnapshot,
+  type AutoOpenWorkspaceSnapshot,
 } from "../shared/auto-open";
 import { watchPreferencesSub } from "../shared/contracts";
 import { PANEL_ID, PANEL_LOCATION } from "./pills";
 
 const COMPACT_WIDTH_BREAKPOINT = 768;
-const UNAVAILABLE_RETRY_DELAYS_MS = [150, 500, 1500] as const;
+const INITIAL_LIST_LIMIT = 200;
+const UNAVAILABLE_RETRY_DELAYS_MS = [150, 500, 1500, 3000] as const;
 
 type BufferedEvent =
-  | { kind: "workspace"; workspaceId: string }
+  | { kind: "workspace"; workspace: AutoOpenWorkspaceSnapshot }
   | { kind: "agent"; agent: AutoOpenAgentSnapshot };
+
+type Releasable = { release(): Promise<void> };
 
 function isDesktopWide(): boolean {
   if (Platform.OS !== "web") return false;
@@ -32,6 +36,32 @@ function toTabSnapshots(tabs: readonly PluginLayoutTab[]): AutoOpenTabSnapshot[]
   }));
 }
 
+function extractEntries(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === "object") {
+    const obj = raw as { entries?: unknown; workspaces?: unknown; agents?: unknown; items?: unknown };
+    if (Array.isArray(obj.entries)) return obj.entries;
+    if (Array.isArray(obj.workspaces)) return obj.workspaces;
+    if (Array.isArray(obj.agents)) return obj.agents;
+    if (Array.isArray(obj.items)) return obj.items;
+  }
+  return [];
+}
+
+function unwrapWorkspace(raw: unknown): AutoOpenWorkspaceSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const wrapped = raw as { workspace?: Record<string, unknown> } & Record<string, unknown>;
+  const entry = (wrapped.workspace ?? wrapped) as Record<string, unknown>;
+  if (typeof entry.id !== "string" || entry.id.length === 0) return null;
+  return {
+    id: entry.id,
+    background: entry.background === true,
+    internal: entry.internal === true,
+    archivingAt: typeof entry.archivingAt === "string" ? entry.archivingAt : null,
+    createdAt: typeof entry.createdAt === "string" ? entry.createdAt : null,
+  };
+}
+
 function unwrapAgent(raw: unknown): AutoOpenAgentSnapshot | null {
   if (!raw || typeof raw !== "object") return null;
   const wrapped = raw as { agent?: Record<string, unknown> } & Record<string, unknown>;
@@ -43,21 +73,18 @@ function unwrapAgent(raw: unknown): AutoOpenAgentSnapshot | null {
     background: entry.background === true,
     parentAgentId: typeof entry.parentAgentId === "string" ? entry.parentAgentId : null,
     archivedAt: typeof entry.archivedAt === "string" ? entry.archivedAt : null,
+    createdAt: typeof entry.createdAt === "string" ? entry.createdAt : null,
   };
-}
-
-function extractWorkspaceId(raw: unknown): string | null {
-  if (!raw || typeof raw !== "object") return null;
-  const entry = raw as { id?: unknown };
-  return typeof entry.id === "string" && entry.id.length > 0 ? entry.id : null;
 }
 
 export function openProgressPanel(client: PluginClientContext, workspaceId: string): void {
   if (typeof client.workspaceLayout === "function") {
-    client.workspaceLayout(workspaceId).open(
+    const layout = client.workspaceLayout(workspaceId);
+    layout.open(
       { panelId: PANEL_ID },
       { placement: { type: PANEL_LOCATION }, intent: "reveal" },
     );
+    layout.explorer.show();
     return;
   }
   client.openPanel(PANEL_ID, { workspaceId, location: PANEL_LOCATION });
@@ -65,10 +92,12 @@ export function openProgressPanel(client: PluginClientContext, workspaceId: stri
 
 export function contributeAutoOpen(client: PluginClientContext): () => void {
   let stopped = false;
-  const tracker = createAutoOpenTracker({ enabled: true });
+  const tracker = createAutoOpenTracker({ enabled: true, startedAtMs: Date.now() });
   const layoutUnsubs = new Map<string, () => void>();
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const buffered: BufferedEvent[] = [];
+  let wsSubscription: Releasable | undefined;
+  let agentSubscription: Releasable | undefined;
 
   const clearRetry = (workspaceId: string) => {
     const timer = retryTimers.get(workspaceId);
@@ -122,11 +151,11 @@ export function contributeAutoOpen(client: PluginClientContext): () => void {
     layoutUnsubs.set(workspaceId, unsubscribe);
   };
 
-  const handleWorkspaceUpsert = (workspaceId: string) => {
-    watchWorkspaceLayout(workspaceId);
-    const tabs = readWorkspaceTabs(workspaceId);
-    if (tracker.onWorkspaceUpsert(workspaceId, tabs)) {
-      revealProgress(workspaceId);
+  const handleWorkspaceUpsert = (workspace: AutoOpenWorkspaceSnapshot) => {
+    watchWorkspaceLayout(workspace.id);
+    const tabs = readWorkspaceTabs(workspace.id);
+    if (tracker.onWorkspaceUpsert(workspace, tabs)) {
+      revealProgress(workspace.id);
     }
   };
 
@@ -158,13 +187,13 @@ export function contributeAutoOpen(client: PluginClientContext): () => void {
       clearRetry(update.id);
       return;
     }
-    const workspaceId = extractWorkspaceId(update.workspace);
-    if (!workspaceId) return;
+    const workspace = unwrapWorkspace(update.workspace);
+    if (!workspace) return;
     if (!tracker.isSeeded()) {
-      buffered.push({ kind: "workspace", workspaceId });
+      buffered.push({ kind: "workspace", workspace });
       return;
     }
-    handleWorkspaceUpsert(workspaceId);
+    handleWorkspaceUpsert(workspace);
   });
 
   const stopAgentSub = client.paseo.agents.subscribe((update) => {
@@ -180,17 +209,33 @@ export function contributeAutoOpen(client: PluginClientContext): () => void {
 
   const initialize = async () => {
     try {
-      const [wsList, agentList] = await Promise.all([
-        client.paseo.workspaces.list(),
-        client.paseo.agents.list({ filter: { includeArchived: false } }),
+      const [wsRes, agentRes] = await Promise.all([
+        client.paseo.workspaces.list({
+          page: { limit: INITIAL_LIST_LIMIT },
+          subscribe: {},
+        }),
+        client.paseo.agents.list({
+          filter: { includeArchived: false },
+          page: { limit: INITIAL_LIST_LIMIT },
+          subscribe: {},
+        }),
       ]);
-      if (stopped) return;
 
-      const workspaceIds = (Array.isArray(wsList) ? wsList : [])
-        .map(extractWorkspaceId)
-        .filter((id): id is string => id !== null);
+      wsSubscription = wsRes.subscription;
+      agentSubscription = agentRes.subscription;
 
-      const agents = (Array.isArray(agentList) ? agentList : [])
+      if (stopped) {
+        void wsSubscription?.release().catch(() => {});
+        void agentSubscription?.release().catch(() => {});
+        return;
+      }
+
+      const workspaceIds = extractEntries(wsRes)
+        .map(unwrapWorkspace)
+        .filter((ws): ws is AutoOpenWorkspaceSnapshot => ws !== null)
+        .map((ws) => ws.id);
+
+      const agents = extractEntries(agentRes)
         .map(unwrapAgent)
         .filter((agent): agent is AutoOpenAgentSnapshot => agent !== null);
 
@@ -208,7 +253,7 @@ export function contributeAutoOpen(client: PluginClientContext): () => void {
       for (const event of pending) {
         if (stopped) return;
         if (event.kind === "workspace") {
-          handleWorkspaceUpsert(event.workspaceId);
+          handleWorkspaceUpsert(event.workspace);
         } else {
           handleAgentUpsert(event.agent);
         }
@@ -228,6 +273,8 @@ export function contributeAutoOpen(client: PluginClientContext): () => void {
     stopWorkspaceSub();
     stopAgentSub();
     stopPrefSub?.();
+    void wsSubscription?.release().catch(() => {});
+    void agentSubscription?.release().catch(() => {});
     for (const unsub of layoutUnsubs.values()) unsub();
     layoutUnsubs.clear();
     for (const timer of retryTimers.values()) clearTimeout(timer);
