@@ -37,6 +37,13 @@ export function contributePills(client: PluginClientContext): () => void {
   const pills = new Map<string, { workspaceId: string; label: string; icon: string; reg: PluginButtonRegistration }>();
 
   const openProgress = (workspaceId: string) => {
+    if (typeof client.workspaceLayout === "function") {
+      client.workspaceLayout(workspaceId).open(
+        { panelId: PANEL_ID },
+        { placement: { type: PANEL_LOCATION }, intent: "reveal" },
+      );
+      return;
+    }
     client.openPanel(PANEL_ID, { workspaceId, location: PANEL_LOCATION });
   };
 

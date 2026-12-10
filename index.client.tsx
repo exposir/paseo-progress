@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import React from "react";
+import { contributeAutoOpen } from "./client/auto-open";
 import { ProgressPanel } from "./client/panel";
 import { contributePills, PANEL_ID, PANEL_LOCATION } from "./client/pills";
 import { ProgressSettingsScreen } from "./client/settings";
@@ -23,7 +24,11 @@ export default function contribute(client: PluginClientContext) {
     icon: "ListChecks",
     keywords: ["progress", "dashboard", "steps", "elapsed", "status"],
     context: "workspace",
-    onSelect({ openPanel }) {
+    onSelect({ workspaceLayout, openPanel }) {
+      if (workspaceLayout) {
+        workspaceLayout.open({ panelId: PANEL_ID }, { placement: { type: PANEL_LOCATION }, intent: "reveal" });
+        return;
+      }
       openPanel(PANEL_ID, { location: PANEL_LOCATION });
     },
   });
@@ -36,8 +41,10 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const stopPills = contributePills(client);
+  const stopAutoOpen = contributeAutoOpen(client);
 
   return () => {
+    stopAutoOpen();
     stopPills();
     void stopSettings();
     void stopCommand();

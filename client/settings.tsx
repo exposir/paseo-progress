@@ -1,5 +1,5 @@
 import { type PluginSurfaceProps, useSettings } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import React from "react";
 import { Text, View } from "react-native";
 import { LANGUAGE_OPTIONS, progressSettings, type LanguagePreference } from "../shared/contracts";
@@ -70,6 +70,16 @@ export function ProgressSettingsScreen({ theme }: PluginSurfaceProps) {
 
       <SettingsSection title={m.sectionDisplay}>
         <SettingsCard>
+          <SettingsSwitch
+            label={m.autoOpenLabel}
+            hint={m.autoOpenHint}
+            value={values.autoOpenOnNewSession}
+            disabled={saving}
+            error={saveError}
+            onValueChange={(autoOpenOnNewSession) =>
+              void settings.save({ ...values, autoOpenOnNewSession }, revision)
+            }
+          />
           <SettingsSelect
             label={m.languageLabel}
             hint={m.languageHint}

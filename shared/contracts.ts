@@ -1,4 +1,4 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { dashboardSchema, questionModeSchema } from "./model";
 
@@ -13,6 +13,15 @@ export const progressSettings = defineSettings({
     questionMode: questionModeSchema.default("work_around"),
     staleMinutes: z.number().int().min(0).max(240).default(20),
     language: z.enum(LANGUAGE_OPTIONS).default("auto"),
+    autoOpenOnNewSession: z.boolean().default(true),
+  }),
+});
+
+export const watchPreferencesSub = defineSubscription({
+  name: "progress.preferences.watch",
+  input: z.object({}),
+  event: z.object({
+    autoOpenOnNewSession: z.boolean(),
   }),
 });
 

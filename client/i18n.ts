@@ -53,6 +53,8 @@ export interface Messages {
   staleOff: string;
   staleMinsOption: (m: number) => string;
   sectionDisplay: string;
+  autoOpenLabel: string;
+  autoOpenHint: string;
   languageLabel: string;
   languageHint: string;
   languageAuto: string;
@@ -109,6 +111,8 @@ const ZH: Messages = {
   staleOff: "关闭静默提醒",
   staleMinsOption: (m) => `${m} 分钟无更新后提醒`,
   sectionDisplay: "显示",
+  autoOpenLabel: "新会话默认展示 Progress",
+  autoOpenHint: "新建工作区或新会话时，自动在右侧栏展开进度看板（仅桌面宽屏生效，手动关闭后不会重复弹出）。",
   languageLabel: "界面语言",
   languageHint: "切换看板显示语言。",
   languageAuto: "跟随系统（默认中文）",
@@ -165,6 +169,8 @@ const EN: Messages = {
   staleOff: "Off",
   staleMinsOption: (m) => `After ${m} minutes`,
   sectionDisplay: "Display",
+  autoOpenLabel: "Open Progress on new sessions",
+  autoOpenHint: "Automatically open Progress in the right sidebar for new workspaces and sessions on desktop (won't re-open after you close it).",
   languageLabel: "Language",
   languageHint: "Choose dashboard display language.",
   languageAuto: "Auto",

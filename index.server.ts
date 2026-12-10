@@ -1,5 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { answerQuestionRpc, getAttentionRpc, getDashboardRpc, progressSettings } from "./shared/contracts";
+import {
+  answerQuestionRpc,
+  getAttentionRpc,
+  getDashboardRpc,
+  progressSettings,
+  watchPreferencesSub,
+} from "./shared/contracts";
 import { reduceEvents, type PauseReason, type QuestionMode } from "./shared/model";
 import { resolveSelectedStream } from "./shared/selection";
 import { runPause, runQuestionAnswer, runResume } from "./server/engine";
@@ -10,17 +16,40 @@ export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(progressSettings);
   let questionMode: QuestionMode = "work_around";
   let staleMinutes = 20;
+  let autoOpenOnNewSession = true;
 
   void settings.read().then((state) => {
     if (state.status !== "ready") return;
     questionMode = state.values.questionMode;
     staleMinutes = state.values.staleMinutes;
+    autoOpenOnNewSession = state.values.autoOpenOnNewSession;
   });
 
   const unsubscribeSettings = settings.subscribe((state) => {
     if (state.status !== "ready") return;
     questionMode = state.values.questionMode;
     staleMinutes = state.values.staleMinutes;
+    autoOpenOnNewSession = state.values.autoOpenOnNewSession;
+  });
+
+  server.handle(watchPreferencesSub, (_input, { push, signal }) => {
+    void push({ autoOpenOnNewSession });
+    void settings.read().then((state) => {
+      if (state.status !== "ready" || signal.aborted) return;
+      autoOpenOnNewSession = state.values.autoOpenOnNewSession;
+      void push({ autoOpenOnNewSession });
+    });
+    const unsub = settings.subscribe((state) => {
+      if (state.status !== "ready" || signal.aborted) return;
+      void push({ autoOpenOnNewSession: state.values.autoOpenOnNewSession });
+    });
+    signal.addEventListener(
+      "abort",
+      () => {
+        void unsub();
+      },
+      { once: true },
+    );
   });
 
   const configReader = {
