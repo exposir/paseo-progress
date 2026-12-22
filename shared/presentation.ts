@@ -3,6 +3,20 @@ import { runElapsedMs, ticketElapsedMs, type RunState, type Ticket } from "./mod
 
 export type SegmentTone = "done" | "working" | "paused" | "blocked" | "pending";
 
+/**
+ * Mirrors Paseo's own `isAgentRunning` semantics: an agent is still working when
+ * its turn is running OR it has live background work (shells/monitors left
+ * running after the turn, e.g. a peer `--wait` job). Checking only `status`
+ * makes the panel flip to "paused" the moment a turn ends even though the
+ * background job is still progressing.
+ */
+export function isAgentRunning(agent: {
+  status: string;
+  backgroundWork?: { count?: number } | null;
+}): boolean {
+  return agent.status === "running" || (agent.backgroundWork?.count ?? 0) > 0;
+}
+
 export interface ProgressSegment {
   id: string;
   /** 1-based index among active (non-skipped) steps. */

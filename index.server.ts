@@ -11,6 +11,7 @@ import { resolveSelectedStream } from "./shared/selection";
 import { runPause, runQuestionAnswer, runResume } from "./server/engine";
 import { canonicalDirectory, listWorkspaceStreams, loadState, progressFilePath } from "./server/store";
 import { attachProgressTools, stampAgentId } from "./server/tools";
+import { countLiveBackgroundWork, shouldPauseAfterTurn } from "./server/turn-policy";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(progressSettings);
@@ -188,8 +189,11 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.addHook("agent.turn.after", async ({ agent, outcome }) => {
+  server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
     if (!isForegroundAgent(agent)) return;
+    const liveBackgroundWork =
+      outcome.kind === "completed" ? await countLiveBackgroundWork(paseo, agent.id) : 0;
+    if (!shouldPauseAfterTurn(outcome, liveBackgroundWork)) return;
     const reason: PauseReason =
       outcome.kind === "canceled" ? "canceled" : outcome.kind === "failed" ? "failed" : "idle";
     await runPause(

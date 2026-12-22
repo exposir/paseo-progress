@@ -10,6 +10,7 @@ import {
   buildProgressSegments,
   findActiveStepIndex,
   formatStepDuration,
+  isAgentRunning,
   liveTickIntervalMs,
   localizeItemLabel,
   resolveWaitsForLabel,
@@ -30,6 +31,7 @@ import {
 } from "../server/engine.ts";
 import { listWorkspaceStreams, loadState, progressFilePath, readEvents, workspaceKey } from "../server/store.ts";
 import { ANTIGRAVITY_ASK_QUESTION_GUARD, appendProviderSystemPrompts } from "../server/tools.ts";
+import { countLiveBackgroundWork, shouldPauseAfterTurn } from "../server/turn-policy.ts";
 
 test("real elapsed time accumulates across pause/resume and freezes on done", () => {
   const t0 = Date.parse("2026-12-01T10:00:00.000Z");
@@ -1202,4 +1204,39 @@ test("blank question answers are rejected instead of returning success for an ig
     else process.env.XDG_STATE_HOME = prevXdg;
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("completed turns with live background work keep the run clock active", async () => {
+  assert.equal(shouldPauseAfterTurn({ kind: "completed" }, 0), true);
+  assert.equal(shouldPauseAfterTurn({ kind: "completed" }, 2), false);
+  assert.equal(shouldPauseAfterTurn({ kind: "canceled", reason: "user" }, 2), true);
+  assert.equal(shouldPauseAfterTurn({ kind: "failed", error: { message: "boom" } }, 1), true);
+
+  const fakePaseo = (result: unknown[] | Error) =>
+    ({
+      agents: {
+        ref: () => ({
+          backgroundWork: {
+            list: async () => {
+              if (result instanceof Error) throw result;
+              return result;
+            },
+          },
+        }),
+      },
+    }) as never;
+
+  assert.equal(await countLiveBackgroundWork(fakePaseo([{ id: "a" }, { id: "b" }]), "agt"), 2);
+  assert.equal(await countLiveBackgroundWork(fakePaseo([]), "agt"), 0);
+  assert.equal(await countLiveBackgroundWork(fakePaseo(new Error("unsupported")), "agt"), 0);
+});
+
+test("an idle agent with live background work still counts as running in the panel", () => {
+  assert.equal(isAgentRunning({ status: "running", backgroundWork: { count: 0 } }), true);
+  assert.equal(isAgentRunning({ status: "idle", backgroundWork: { count: 0 } }), false);
+  assert.equal(isAgentRunning({ status: "idle", backgroundWork: { count: 1 } }), true);
+  assert.equal(isAgentRunning({ status: "idle", backgroundWork: { count: 3 } }), true);
+  assert.equal(isAgentRunning({ status: "idle" }), false);
+  assert.equal(isAgentRunning({ status: "idle", backgroundWork: null }), false);
+  assert.equal(isAgentRunning({ status: "error", backgroundWork: { count: 0 } }), false);
 });

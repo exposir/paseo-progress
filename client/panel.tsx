@@ -10,6 +10,7 @@ import {
   buildProgressSegments,
   findActiveStepIndex,
   formatStepDuration,
+  isAgentRunning,
   liveTickIntervalMs,
   localizeItemLabel,
   resolveWaitsForLabel,
@@ -107,12 +108,12 @@ function WorkspaceProgress({ theme, workspaceId, host, layout, openSettings }: P
     () => data?.streams.find((s) => s.streamKey === data.selectedStreamKey) ?? null,
     [data?.selectedStreamKey, data?.streams],
   );
-  const ownerAgentStatus = useAgent(activeStream?.agentId ?? "__none__", (a) => a.status);
+  const ownerAgentRunning = useAgent(activeStream?.agentId ?? "__none__", (a) => isAgentRunning(a));
   const isTerminalStream = Boolean(activeStream?.agentId?.startsWith("term-"));
   const ownerRunning = isTerminalStream
     ? true
-    : activeStream?.agentId && ownerAgentStatus !== null
-      ? ownerAgentStatus === "running"
+    : activeStream?.agentId && ownerAgentRunning !== null
+      ? ownerAgentRunning
       : workspaceRunning;
 
   const run = data?.dashboard.run ?? null;
