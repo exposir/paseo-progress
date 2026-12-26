@@ -126,4 +126,4 @@ paseo plugin reload progress
 
 ## License
 
-MIT © 2026 exposir. Inspired by [`stevecastaneda/paseo-plugins`](https://github.com/stevecastaneda/paseo-plugins) (MIT).
+[MITNC-1.1](LICENSE) © 2026 exposir. Inspired by [`stevecastaneda/paseo-plugins`](https://github.com/stevecastaneda/paseo-plugins) (MIT).

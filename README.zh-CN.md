@@ -1,5 +1,7 @@
 # paseo-progress
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 [English](README.md) | 简体中文
 
 面向 Paseo 的轻量级实时进度看板插件，核心围绕**真实耗时统计**与**按 Workspace 严格隔离**设计。
@@ -99,4 +101,4 @@ paseo plugin reload progress
 
 ## 开源协议
 
-MIT © 2026 exposir。灵感源自并兼容 [`stevecastaneda/paseo-plugins`](https://github.com/stevecastaneda/paseo-plugins)（MIT）。
+[MITNC-1.1](LICENSE) © 2026 exposir。灵感源自并兼容 [`stevecastaneda/paseo-plugins`](https://github.com/stevecastaneda/paseo-plugins)（MIT）。
