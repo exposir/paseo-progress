@@ -1,5 +1,7 @@
 # paseo-progress
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 English | [简体中文](README.zh-CN.md)
 
 A lightweight Paseo workspace progress dashboard built around **real elapsed time** and **per-workspace isolation**.

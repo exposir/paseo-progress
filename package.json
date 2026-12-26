@@ -4,7 +4,7 @@
   "description": "Live Paseo workspace progress dashboard tracking real elapsed time instead of guessed estimates.",
   "private": true,
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "exposir",
   "repository": {
     "type": "git",
