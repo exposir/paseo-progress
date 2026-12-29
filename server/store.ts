@@ -232,13 +232,20 @@ export async function listWorkspaceStreams(
     const agentFromName = name.startsWith(agentPrefix)
       ? streamKey.slice(`ws-${cleanWs}__agt-`.length)
       : null;
+    const inferredAgentId =
+      run.agentId ??
+      agentFromName ??
+      state.dashboard.tickets.find((t) => t.agentId)?.agentId ??
+      state.dashboard.questions.open.find((q) => q.agentId)?.agentId ??
+      state.dashboard.ticker?.agentId ??
+      null;
 
     loaded.push({
       file,
       state,
       summary: {
         streamKey,
-        agentId: run.agentId ?? agentFromName,
+        agentId: inferredAgentId,
         title: run.title,
         status,
         doneCount: state.dashboard.progress.doneCount,
@@ -251,11 +258,22 @@ export async function listWorkspaceStreams(
     });
   }
 
-  loaded.sort((a, b) => {
+  const activeAgentIds = new Set(
+    loaded
+      .filter((item) => item.summary.streamKey.startsWith(agentPrefix) && item.summary.agentId)
+      .map((item) => sanitizeId(item.summary.agentId, 64)),
+  );
+  const deduped = loaded.filter((item) => {
+    if (item.summary.streamKey !== `ws-${cleanWs}`) return true;
+    const legacyAgentId = sanitizeId(item.summary.agentId, 64);
+    return !legacyAgentId || !activeAgentIds.has(legacyAgentId);
+  });
+
+  deduped.sort((a, b) => {
     const rankDiff = STATUS_RANK[a.summary.status] - STATUS_RANK[b.summary.status];
     if (rankDiff !== 0) return rankDiff;
     return Date.parse(b.summary.updatedAt) - Date.parse(a.summary.updatedAt);
   });
 
-  return loaded;
+  return deduped;
 }

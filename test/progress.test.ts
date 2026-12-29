@@ -1240,3 +1240,85 @@ test("an idle agent with live background work still counts as running in the pan
   assert.equal(isAgentRunning({ status: "idle", backgroundWork: null }), false);
   assert.equal(isAgentRunning({ status: "error", backgroundWork: { count: 0 } }), false);
 });
+
+test("superseded legacy workspace stream does not shadow or duplicate the migrated agent stream", async () => {
+  const tmp = await mkdtemp(join(tmpdir(), "paseo-progress-legacy-shadow-"));
+  const stateDir = join(tmp, "state");
+  const workDir = join(tmp, "repo");
+  const prevXdg = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+
+  try {
+    let clock = Date.parse("2026-12-01T02:55:00.000Z");
+    const agentId = "ae1bd17f-9204-457b-9259-315bcf8ddf37";
+
+    // Legacy workspace-level file left unpaused/running before agent-scoped isolation
+    const legacyFile = (await progressFilePath(workDir, "wks_legacy", null)).file;
+    await mkdir(join(stateDir, "paseo-progress-v2"), { recursive: true });
+    await writeFile(
+      legacyFile,
+      [
+        JSON.stringify({ type: "run.start", at: new Date(clock).toISOString(), title: "Legacy zombie run" }),
+        JSON.stringify({
+          type: "ticket.add",
+          at: new Date(clock + 1000).toISOString(),
+          id: "T01",
+          title: "Stuck step",
+          status: "working",
+          agentId,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Same agent later migrated to ws-<wsId>__agt-<agentId>.jsonl and paused cleanly
+    clock += 30 * 60_000;
+    const agtCtx = { cwd: workDir, workspaceId: "wks_legacy", agentId, now: () => new Date(clock) };
+    assert.equal((await runStart(agtCtx, { title: "Current migrated run" })).ok, true);
+    assert.equal((await runTicketAdd(agtCtx, { title: "Step 01", status: "working" })).ok, true);
+    clock += 10_000;
+    assert.equal(await runPause(agtCtx, "idle"), true);
+
+    const streams = await listWorkspaceStreams(workDir, "wks_legacy", { nowMs: clock + 60 * 60_000 });
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0].summary.streamKey, `ws-wks_legacy__agt-${agentId}`);
+    assert.equal(streams[0].summary.title, "Current migrated run");
+    assert.equal(streams[0].summary.status, "paused");
+
+    // Defense-in-depth: resolveSelectedStream prefers agent-scoped stream over legacy stream for same agentId
+    const synthetic = [
+      {
+        streamKey: "ws-wks_legacy",
+        agentId,
+        title: "Legacy zombie run",
+        status: "running" as const,
+        doneCount: 0,
+        activeCount: 1,
+        elapsedMs: 99_999_000,
+        openQuestions: 0,
+        blockers: 0,
+        updatedAt: "2026-12-01T02:55:01.000Z",
+      },
+      streams[0].summary,
+    ];
+    assert.deepEqual(
+      resolveSelectedStream({ streams: synthetic, focusedAgentId: agentId, manualStreamKey: null }),
+      { kind: "stream", streamKey: `ws-wks_legacy__agt-${agentId}` },
+    );
+
+    // A non-superseded legacy stream (different or null agentId) is still preserved
+    const otherLegacyFile = (await progressFilePath(workDir, "wks_legacy_only", null)).file;
+    await writeFile(
+      otherLegacyFile,
+      JSON.stringify({ type: "run.start", at: new Date(clock).toISOString(), title: "Standalone legacy run" }) + "\n",
+      "utf8",
+    );
+    const legacyOnly = await listWorkspaceStreams(workDir, "wks_legacy_only", { nowMs: clock });
+    assert.equal(legacyOnly.length, 1);
+    assert.equal(legacyOnly[0].summary.streamKey, "ws-wks_legacy_only");
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevXdg;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

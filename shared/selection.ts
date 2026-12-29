@@ -38,7 +38,9 @@ export function resolveSelectedStream(input: StreamSelectionInput): StreamSelect
     if (liveTerminal) return { kind: "stream", streamKey: liveTerminal.streamKey };
   }
   if (focusedAgentId) {
-    const matched = streams.find((s) => s.agentId === focusedAgentId);
+    const matched =
+      streams.find((s) => s.agentId === focusedAgentId && s.streamKey.includes("__agt-")) ??
+      streams.find((s) => s.agentId === focusedAgentId);
     if (matched) return { kind: "stream", streamKey: matched.streamKey };
     return { kind: "empty_for_agent", agentId: focusedAgentId };
   }
